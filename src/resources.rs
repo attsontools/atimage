@@ -116,6 +116,14 @@ impl ResourceRegistry {
         Ok(descriptor.clone())
     }
 
+    pub fn resolve_current(
+        &self,
+        resource_id: &ResourceId,
+        now_ms: u64,
+    ) -> Result<ResourceDescriptor, ImageError> {
+        self.resolve(resource_id, &self.generation, now_ms)
+    }
+
     pub fn release(&self, resource_id: &ResourceId) -> Result<(), ImageError> {
         let descriptor = self
             .entries

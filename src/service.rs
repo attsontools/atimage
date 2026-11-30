@@ -6,8 +6,11 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::blob::BlobStore;
+use crate::imaging::ocr::OcrEngine;
+use crate::imaging::ImageProcessor;
 use crate::protocol::{parse_request, ImageRequest};
 use crate::resources::ResourceRegistry;
+use crate::selections::{SelectionResolver, UnavailableSelections};
 use crate::settings::SettingsStore;
 use crate::ImageError;
 
@@ -15,17 +18,50 @@ pub struct ImageService {
     settings: Mutex<SettingsStore>,
     resources: Arc<ResourceRegistry>,
     blobs: BlobStore,
+    processor: ImageProcessor,
 }
 
 impl ImageService {
     pub fn new(root: impl AsRef<Path>, generation: impl Into<String>) -> Result<Self, ImageError> {
         let root = root.as_ref();
+        Self::with_processing_dependencies(root, generation, Arc::new(UnavailableSelections))
+    }
+
+    pub fn with_processing_dependencies(
+        root: impl AsRef<Path>,
+        generation: impl Into<String>,
+        selections: Arc<dyn SelectionResolver>,
+    ) -> Result<Self, ImageError> {
+        Self::with_dependencies(root, generation, selections, None)
+    }
+
+    pub fn with_ocr_dependencies(
+        root: impl AsRef<Path>,
+        generation: impl Into<String>,
+        selections: Arc<dyn SelectionResolver>,
+        ocr: OcrEngine,
+    ) -> Result<Self, ImageError> {
+        Self::with_dependencies(root, generation, selections, Some(ocr))
+    }
+
+    fn with_dependencies(
+        root: impl AsRef<Path>,
+        generation: impl Into<String>,
+        selections: Arc<dyn SelectionResolver>,
+        ocr: Option<OcrEngine>,
+    ) -> Result<Self, ImageError> {
+        let root = root.as_ref();
         let resources = Arc::new(ResourceRegistry::new(root, generation)?);
         let blobs = BlobStore::new(root, resources.clone())?;
+        let processor = match ocr {
+            Some(ocr) => ImageProcessor::with_ocr(selections, resources.clone(), ocr),
+            None => ImageProcessor::new(selections, resources.clone()),
+        };
         Ok(Self {
             settings: Mutex::new(SettingsStore::open(root)?),
             resources,
             blobs,
+            processor,
         })
     }
 
@@ -72,18 +108,15 @@ impl ImageService {
                     "CommandOrControl+Shift+R",
                 )
             }
-            ImageRequest::Compress(_)
-            | ImageRequest::Convert(_)
-            | ImageRequest::ExifRead(_)
-            | ImageRequest::ExifStrip(_)
-            | ImageRequest::OcrRun(_)
-            | ImageRequest::FilePreview(_)
-            | ImageRequest::OutputWrite(_) => {
-                return Err(ImageError::new(
-                    "IMAGE_PROCESSING_NOT_IMPLEMENTED",
-                    "Image processing is not implemented",
-                ))
+            ImageRequest::Compress(params) => to_value(self.processor.compress(params)?)?,
+            ImageRequest::Convert(params) => to_value(self.processor.convert(params)?)?,
+            ImageRequest::ExifRead(params) => to_value(self.processor.read_exif(params)?)?,
+            ImageRequest::ExifStrip(params) => to_value(self.processor.strip_exif(params)?)?,
+            ImageRequest::FilePreview(params) => to_value(self.processor.preview(params, now_ms)?)?,
+            ImageRequest::OutputWrite(params) => {
+                to_value(self.processor.write_output(params, now_ms)?)?
             }
+            ImageRequest::OcrRun(params) => to_value(self.processor.run_ocr(params)?)?,
             ImageRequest::CaptureCapabilities(_)
             | ImageRequest::CapturePrepare(_)
             | ImageRequest::CaptureCommit(_)
