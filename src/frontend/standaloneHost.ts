@@ -5,7 +5,6 @@ import { open, save } from '@tauri-apps/plugin-dialog';
 import type {
   ImageEvent,
   ImageHost,
-  ImageMime,
   ImageMethod,
   PickedDirectory,
   PickedImageFile,
@@ -43,25 +42,13 @@ export function createStandaloneHost(
       return await dependencies.invoke('image_service_request', { method, params }) as T;
     },
     async pickFiles(options): Promise<PickedImageFile[]> {
-      const selected = await dependencies.open({
-        multiple: options.multiple,
-        filters: [{ name: 'Images', extensions: ['png', 'jpg', 'jpeg', 'webp'] }]
-      });
-      const paths = typeof selected === 'string' ? [selected] : selected ?? [];
-      return paths.map((path) => ({
-        token: path,
-        name: fileName(path),
-        mime: imageMime(path)
-      }));
+      return await dependencies.invoke('image_pick_files', { multiple: options.multiple }) as PickedImageFile[];
     },
     async pickDirectory(): Promise<PickedDirectory | null> {
-      const selected = await dependencies.open({ directory: true, multiple: false });
-      if (typeof selected !== 'string') return null;
-      return { token: selected, name: fileName(selected) };
+      return await dependencies.invoke('image_pick_directory') as PickedDirectory | null;
     },
     async pickSavePath(options): Promise<PickedSavePath | null> {
-      const selected = await dependencies.save({ defaultPath: options.suggestedName });
-      return selected ? { token: selected, name: fileName(selected) } : null;
+      return await dependencies.invoke('image_pick_save_path', { suggestedName: options.suggestedName }) as PickedSavePath | null;
     },
     async openWindow(windowId, payload = {}) {
       await dependencies.invoke('image_open_auxiliary_window', { windowId, payload });
@@ -90,6 +77,7 @@ export function createStandaloneHost(
         }
         registeredRemove = remove;
         removers.add(remove);
+        void dependencies.invoke('image_window_ready').catch(() => undefined);
       }).finally(() => pendingListeners.delete(registration));
       pendingListeners.add(registration);
       return () => {
@@ -116,15 +104,4 @@ function browserDependencies(): StandaloneDependencies {
     open: (options) => open(options as Parameters<typeof open>[0]),
     save: (options) => save(options as Parameters<typeof save>[0])
   };
-}
-
-function fileName(path: string): string {
-  return path.split(/[\\/]/).filter(Boolean).pop() ?? path;
-}
-
-function imageMime(path: string): ImageMime {
-  const extension = path.split('.').pop()?.toLowerCase();
-  if (extension === 'png') return 'image/png';
-  if (extension === 'webp') return 'image/webp';
-  return 'image/jpeg';
 }

@@ -1,0 +1,702 @@
+pub mod policy;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use atimage::{
+    resolve_standalone_data_directory, DataDirectoryEnvironment, ServiceSupervisor,
+    ServiceSupervisorError, StandaloneService,
+};
+use policy::{
+    auxiliary, input_region_hits, policy_error, shortcut_entries, validate_control, validate_size,
+    InputRegion, ResourceSessions, ShortcutEntry,
+};
+use serde_json::{json, Value};
+use tauri::async_runtime::{JoinHandle, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri_plugin_dialog::DialogExt;
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+
+type Result<T> = std::result::Result<T, ServiceSupervisorError>;
+
+struct DesktopService {
+    service: Arc<StandaloneService>,
+    resources: Arc<ResourceSessions>,
+    forwarder: Mutex<Option<(u64, JoinHandle<()>)>>,
+    shortcuts: StdMutex<Vec<ShortcutEntry>>,
+    payloads: StdMutex<HashMap<String, Value>>,
+    input_regions: StdMutex<HashMap<String, InputRegion>>,
+}
+
+impl DesktopService {
+    async fn connect(&self, app: AppHandle) -> Result<()> {
+        self.service.connect().await?;
+        let mut forwarder = self.forwarder.lock().await;
+        let generation = self.service.generation();
+        if forwarder
+            .as_ref()
+            .is_some_and(|(existing, _)| *existing == generation)
+        {
+            return Ok(());
+        }
+        self.resources.revoke_all();
+        if let Some((_, previous)) = forwarder.take() {
+            previous.abort();
+        }
+        let mut events = self.service.subscribe().await?;
+        let service = self.service.clone();
+        let resources = self.resources.clone();
+        *forwarder = Some((
+            generation,
+            tauri::async_runtime::spawn(async move {
+                loop {
+                    let event = match events.recv().await {
+                        Ok(event) => event,
+                        Err(error) if error.to_string().contains("lagged") => continue,
+                        Err(_) => break,
+                    };
+                    match event["type"].as_str() {
+                        Some("host.shortcuts.sync") => {
+                            let _ = sync_shortcuts(&app, &event);
+                            if event["entries"] == json!([]) {
+                                resources.revoke_all();
+                            }
+                        }
+                        Some("host.ui.open") => {
+                            if let Some(id) = event["windowId"].as_str() {
+                                let _ = open_auxiliary(&app, id, event["payload"].clone());
+                            }
+                        }
+                        Some("image.resource.release") => {
+                            if let Some(id) = event["resourceId"].as_str() {
+                                resources.revoke_resource(id);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if event["type"] != "host.shortcuts.sync" && event["type"] != "host.ui.open" {
+                        for (label, window) in app.webview_windows() {
+                            if let Ok(event) =
+                                with_resource_urls(&service, &resources, &label, event.clone())
+                                    .await
+                            {
+                                let _ = window.emit("image://event", event);
+                            }
+                        }
+                    }
+                }
+                resources.revoke_all();
+                let _ = sync_shortcuts(&app, &json!({"type":"host.shortcuts.sync","entries":[]}));
+            }),
+        ));
+        Ok(())
+    }
+
+    async fn disconnect(&self, app: &AppHandle) {
+        if let Some((_, forwarder)) = self.forwarder.lock().await.take() {
+            forwarder.abort();
+        }
+        self.resources.revoke_all();
+        let _ = sync_shortcuts(app, &json!({"type":"host.shortcuts.sync","entries":[]}));
+        self.service.disconnect().await;
+    }
+}
+
+fn sync_shortcuts(app: &AppHandle, event: &Value) -> Result<()> {
+    let next = shortcut_entries(event)?;
+    let state = app.state::<DesktopService>();
+    let mut entries = state.shortcuts.lock().map_err(|_| policy_error())?;
+    if entries
+        .iter()
+        .map(|entry| (&entry.id, &entry.accelerator))
+        .eq(next.iter().map(|entry| (&entry.id, &entry.accelerator)))
+    {
+        return Ok(());
+    }
+    let old = entries.clone();
+    let register = |items: &[ShortcutEntry]| -> Result<()> {
+        for entry in items {
+            let shortcut = entry
+                .accelerator
+                .parse::<Shortcut>()
+                .map_err(|_| policy_error())?;
+            let window_id = entry.window_id.clone();
+            let payload = entry.payload.clone();
+            app.global_shortcut()
+                .on_shortcut(shortcut, move |app, _, event| {
+                    if event.state == ShortcutState::Pressed {
+                        let _ = open_auxiliary(app, &window_id, payload.clone());
+                    }
+                })
+                .map_err(|_| {
+                    ServiceSupervisorError::new(
+                        "IMAGE_SHORTCUT_REGISTRATION_FAILED",
+                        "Image shortcut registration failed",
+                    )
+                })?;
+        }
+        Ok(())
+    };
+    app.global_shortcut()
+        .unregister_all()
+        .map_err(|_| policy_error())?;
+    if let Err(error) = register(&next) {
+        let _ = app.global_shortcut().unregister_all();
+        let _ = register(&old);
+        return Err(error);
+    }
+    *entries = next;
+    Ok(())
+}
+
+fn open_auxiliary(app: &AppHandle, id: &str, payload: Value) -> Result<()> {
+    let spec = auxiliary(id, &payload)?;
+    if spec.overlay {
+        if let Some(window) = app.get_webview_window(id) {
+            let _ = window.show();
+            let _ = window.set_focus();
+            let event_type = if id == "capture-overlay" {
+                "image.capture.activated"
+            } else {
+                "image.recording.toggle"
+            };
+            let _ = window.emit(
+                "image://event",
+                json!({"type":event_type,"payload":payload}),
+            );
+            return Ok(());
+        }
+    }
+    let label = if spec.overlay {
+        id.to_string()
+    } else {
+        format!("pin-{}", uuid::Uuid::new_v4())
+    };
+    let state = app.state::<DesktopService>();
+    state
+        .payloads
+        .lock()
+        .map_err(|_| policy_error())?
+        .insert(label.clone(), payload);
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(spec.entry.into()))
+        .title("AT.Image")
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .resizable(!spec.overlay);
+    if spec.overlay {
+        if let Some(monitor) = app.primary_monitor().map_err(|_| policy_error())? {
+            let scale = monitor.scale_factor();
+            let position = monitor.position();
+            let size = monitor.size();
+            builder = builder
+                .position(f64::from(position.x) / scale, f64::from(position.y) / scale)
+                .inner_size(
+                    f64::from(size.width) / scale,
+                    f64::from(size.height) / scale,
+                );
+        }
+    } else {
+        builder = builder.inner_size(480.0, 360.0);
+    }
+    builder.build().map_err(|_| policy_error())?;
+    Ok(())
+}
+
+async fn with_resource_urls(
+    service: &StandaloneService,
+    resources: &ResourceSessions,
+    label: &str,
+    mut value: Value,
+) -> Result<Value> {
+    if value["type"] == "image.resource.release" {
+        return Ok(value);
+    }
+    fn ids(value: &Value, found: &mut Vec<String>) {
+        match value {
+            Value::Object(object) => {
+                if let Some(id) = object.get("resourceId").and_then(Value::as_str) {
+                    if !found.iter().any(|existing| existing == id) {
+                        found.push(id.into());
+                    }
+                }
+                for nested in object.values() {
+                    ids(nested, found);
+                }
+            }
+            Value::Array(array) => {
+                for nested in array {
+                    ids(nested, found);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn attach(value: &mut Value, urls: &HashMap<String, String>) {
+        match value {
+            Value::Object(object) => {
+                if let Some(url) = object
+                    .get("resourceId")
+                    .and_then(Value::as_str)
+                    .and_then(|id| urls.get(id))
+                {
+                    object.insert("resourceUrl".into(), json!(url));
+                }
+                for nested in object.values_mut() {
+                    attach(nested, urls);
+                }
+            }
+            Value::Array(array) => {
+                for nested in array {
+                    attach(nested, urls);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    ids(&value, &mut found);
+    let mut urls = HashMap::new();
+    for id in found {
+        let descriptor = service.resource(&id).await?;
+        urls.insert(id, resources.register(label, &descriptor)?);
+    }
+    attach(&mut value, &urls);
+    Ok(value)
+}
+
+#[tauri::command]
+async fn image_service_connect(service: State<'_, DesktopService>, app: AppHandle) -> Result<()> {
+    service.connect(app).await
+}
+#[tauri::command]
+async fn image_service_disconnect(
+    service: State<'_, DesktopService>,
+    app: AppHandle,
+) -> Result<()> {
+    service.disconnect(&app).await;
+    Ok(())
+}
+#[tauri::command]
+async fn image_service_request(
+    service: State<'_, DesktopService>,
+    window: WebviewWindow,
+    method: String,
+    params: Value,
+) -> Result<Value> {
+    atimage::protocol::parse_request(&method, params.clone())
+        .map_err(|error| ServiceSupervisorError::new(error.code, error.message))?;
+    service.connect(window.app_handle().clone()).await?;
+    let result = service.service.request(method, params).await?;
+    with_resource_urls(&service.service, &service.resources, window.label(), result).await
+}
+#[tauri::command]
+async fn image_resource_url(
+    service: State<'_, DesktopService>,
+    window: WebviewWindow,
+    resource_id: String,
+) -> Result<String> {
+    let descriptor = service.service.resource(&resource_id).await?;
+    service.resources.register(window.label(), &descriptor)
+}
+#[tauri::command]
+fn image_open_auxiliary_window(app: AppHandle, window_id: String, payload: Value) -> Result<()> {
+    open_auxiliary(&app, &window_id, payload)
+}
+#[tauri::command]
+async fn image_window_ready(
+    service: State<'_, DesktopService>,
+    window: WebviewWindow,
+) -> Result<()> {
+    let payload = service
+        .payloads
+        .lock()
+        .map_err(|_| policy_error())?
+        .get(window.label())
+        .cloned();
+    if window.label().starts_with("pin-") {
+        if let Some(mut payload) = payload {
+            payload["type"] = json!("image.pin.activated");
+            let event = with_resource_urls(
+                &service.service,
+                &service.resources,
+                window.label(),
+                payload,
+            )
+            .await?;
+            window
+                .emit("image://event", event)
+                .map_err(|_| policy_error())?;
+        }
+    }
+    Ok(())
+}
+#[tauri::command]
+fn image_resize_window(window: WebviewWindow, width: f64, height: f64) -> Result<()> {
+    validate_control(window.label(), "resize")?;
+    validate_size(width, height)?;
+    window
+        .set_size(tauri::LogicalSize::new(width, height))
+        .map_err(|_| policy_error())
+}
+#[tauri::command]
+fn image_start_window_drag(window: WebviewWindow) -> Result<()> {
+    validate_control(window.label(), "drag")?;
+    window.start_dragging().map_err(|_| policy_error())
+}
+#[tauri::command]
+fn image_close_window(window: WebviewWindow) -> Result<()> {
+    validate_control(window.label(), "close")?;
+    window.close().map_err(|_| policy_error())
+}
+#[tauri::command]
+fn image_set_input_region(
+    service: State<'_, DesktopService>,
+    window: WebviewWindow,
+    region: Option<InputRegion>,
+) -> Result<()> {
+    validate_control(window.label(), "input-region")?;
+    let mut regions = service.input_regions.lock().map_err(|_| policy_error())?;
+    if let Some(region) = region {
+        validate_size(region.width, region.height)?;
+        if !region.x.is_finite() || !region.y.is_finite() || region.x < 0.0 || region.y < 0.0 {
+            return Err(policy_error());
+        }
+        let size = window.inner_size().map_err(|_| policy_error())?;
+        let scale = window.scale_factor().map_err(|_| policy_error())?;
+        if region.x + region.width > f64::from(size.width) / scale + 1.0
+            || region.y + region.height > f64::from(size.height) / scale + 1.0
+        {
+            return Err(policy_error());
+        }
+        window.cursor_position().map_err(|_| policy_error())?;
+        regions.insert(window.label().into(), region);
+    } else {
+        regions.remove(window.label());
+        window
+            .set_ignore_cursor_events(false)
+            .map_err(|_| policy_error())?;
+    }
+    Ok(())
+}
+
+fn selected_path(path: tauri_plugin_dialog::FilePath) -> Result<PathBuf> {
+    path.into_path().map_err(|_| policy_error())
+}
+async fn grant(service: &StandaloneService, kind: &str, path: PathBuf) -> Result<Value> {
+    let token = service.grant_selection(kind, &path).await?;
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let mut value = json!({"token":token,"name":name});
+    if kind == "file" {
+        let mime = match path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_lowercase()
+            .as_str()
+        {
+            "png" => "image/png",
+            "webp" => "image/webp",
+            _ => "image/jpeg",
+        };
+        value["mime"] = json!(mime);
+    }
+    Ok(value)
+}
+#[tauri::command]
+async fn image_pick_files(
+    app: AppHandle,
+    service: State<'_, DesktopService>,
+    multiple: bool,
+) -> Result<Value> {
+    let picker = app
+        .dialog()
+        .file()
+        .add_filter("Images", &["png", "jpg", "jpeg", "webp"]);
+    let paths = tauri::async_runtime::spawn_blocking(move || {
+        if multiple {
+            picker.blocking_pick_files().unwrap_or_default()
+        } else {
+            picker.blocking_pick_file().into_iter().collect()
+        }
+    })
+    .await
+    .map_err(|_| policy_error())?;
+    if paths.len() > 100 {
+        return Err(policy_error());
+    }
+    let mut selected = Vec::new();
+    for path in paths {
+        selected.push(grant(&service.service, "file", selected_path(path)?).await?);
+    }
+    Ok(Value::Array(selected))
+}
+#[tauri::command]
+async fn image_pick_directory(app: AppHandle, service: State<'_, DesktopService>) -> Result<Value> {
+    let path =
+        tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder())
+            .await
+            .map_err(|_| policy_error())?;
+    match path {
+        Some(path) => grant(&service.service, "directory", selected_path(path)?).await,
+        None => Ok(Value::Null),
+    }
+}
+#[tauri::command]
+async fn image_pick_save_path(
+    app: AppHandle,
+    service: State<'_, DesktopService>,
+    suggested_name: String,
+) -> Result<Value> {
+    if suggested_name.len() > 200
+        || suggested_name.is_empty()
+        || suggested_name
+            .chars()
+            .any(|character| character.is_control() || matches!(character, '/' | '\\'))
+    {
+        return Err(policy_error());
+    }
+    let path = tauri::async_runtime::spawn_blocking(move || {
+        app.dialog()
+            .file()
+            .set_file_name(suggested_name)
+            .blocking_save_file()
+    })
+    .await
+    .map_err(|_| policy_error())?;
+    match path {
+        Some(path) => grant(&service.service, "save", selected_path(path)?).await,
+        None => Ok(Value::Null),
+    }
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(|app| {
+            let data = standalone_data_directory()?;
+            let supervisor = ServiceSupervisor::new(
+                data.join("service.endpoint.json"),
+                data.clone(),
+                service_executable(app)?,
+                "atimage-standalone",
+                env!("CARGO_PKG_VERSION"),
+                Duration::from_secs(10),
+            );
+            app.manage(DesktopService {
+                service: Arc::new(StandaloneService::new(supervisor)),
+                resources: Arc::new(ResourceSessions::new(data)),
+                forwarder: Mutex::new(None),
+                shortcuts: StdMutex::new(Vec::new()),
+                payloads: StdMutex::new(HashMap::new()),
+                input_regions: StdMutex::new(HashMap::new()),
+            });
+            let hit_test_app = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(Duration::from_millis(16));
+                let state = hit_test_app.state::<DesktopService>();
+                let regions = match state.input_regions.lock() {
+                    Ok(regions) => regions.clone(),
+                    Err(_) => break,
+                };
+                for (label, region) in regions {
+                    if let Some(window) = hit_test_app.get_webview_window(&label) {
+                        if let (Ok(cursor), Ok(position), Ok(scale)) = (
+                            window.cursor_position(),
+                            window.outer_position(),
+                            window.scale_factor(),
+                        ) {
+                            let hit = input_region_hits(
+                                Some(&region),
+                                (cursor.x - f64::from(position.x)) / scale,
+                                (cursor.y - f64::from(position.y)) / scale,
+                            );
+                            let _ = window.set_ignore_cursor_events(!hit);
+                        }
+                    }
+                }
+            });
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let state = handle.state::<DesktopService>();
+                let _ = state.connect(handle.clone()).await;
+            });
+            Ok(())
+        })
+        .register_asynchronous_uri_scheme_protocol(
+            "image-resource",
+            |context, request, responder| {
+                let app = context.app_handle().clone();
+                let label = context.webview_label().to_owned();
+                std::thread::spawn(move || {
+                    let state = app.state::<DesktopService>();
+                    let token = request.uri().path().trim_start_matches('/');
+                    let result = if matches!(request.method().as_str(), "GET" | "HEAD") {
+                        state.resources.read_method(
+                            &label,
+                            token,
+                            request
+                                .headers()
+                                .get("Range")
+                                .and_then(|value| value.to_str().ok()),
+                            request.method() == "HEAD",
+                        )
+                    } else {
+                        Err(policy_error())
+                    };
+                    let response = match result {
+                        Ok(body) => {
+                            let mut response = tauri::http::Response::builder()
+                                .status(body.status)
+                                .header("Content-Type", body.mime)
+                                .header("Content-Length", body.length.to_string())
+                                .header("Accept-Ranges", "bytes")
+                                .header("Cache-Control", "no-store")
+                                .header("X-Content-Type-Options", "nosniff");
+                            if let Some(origin) = request
+                                .headers()
+                                .get("Origin")
+                                .and_then(|origin| origin.to_str().ok())
+                                .and_then(policy::resource_origin)
+                            {
+                                response = response
+                                    .header("Access-Control-Allow-Origin", origin)
+                                    .header("Vary", "Origin");
+                            }
+                            if let Some(range) = body.content_range {
+                                response = response.header("Content-Range", range);
+                            }
+                            response.body(body.bytes).unwrap()
+                        }
+                        Err(_) => tauri::http::Response::builder()
+                            .status(404)
+                            .body(Vec::new())
+                            .unwrap(),
+                    };
+                    responder.respond(response);
+                });
+            },
+        )
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+            if let tauri::WindowEvent::Destroyed = event {
+                let state = window.app_handle().state::<DesktopService>();
+                state.resources.revoke_window(window.label());
+                if let Ok(mut regions) = state.input_regions.lock() {
+                    regions.remove(window.label());
+                }
+                if let Ok(mut payloads) = state.payloads.lock() {
+                    payloads.remove(window.label());
+                };
+            }
+        })
+        .on_page_load(|window, payload| {
+            if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                window
+                    .app_handle()
+                    .state::<DesktopService>()
+                    .resources
+                    .revoke_window(window.label());
+            }
+        })
+        .invoke_handler(tauri::generate_handler![
+            image_service_connect,
+            image_service_request,
+            image_service_disconnect,
+            image_resource_url,
+            image_pick_files,
+            image_pick_directory,
+            image_pick_save_path,
+            image_open_auxiliary_window,
+            image_window_ready,
+            image_resize_window,
+            image_start_window_drag,
+            image_set_input_region,
+            image_close_window
+        ])
+        .build(tauri::generate_context!())
+        .expect("failed to run AT.Image");
+    app.run(|app, event| {
+        if matches!(event, tauri::RunEvent::Exit) {
+            let _ = app.global_shortcut().unregister_all();
+            app.state::<DesktopService>().resources.revoke_all();
+        }
+    });
+}
+
+fn standalone_data_directory() -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    resolve_standalone_data_directory(
+        std::env::consts::OS,
+        &DataDirectoryEnvironment {
+            home: std::env::var_os("HOME").map(PathBuf::from),
+            app_data: std::env::var_os("APPDATA").map(PathBuf::from),
+            xdg_data: std::env::var_os("XDG_DATA_HOME").map(PathBuf::from),
+        },
+    )
+    .map_err(Into::into)
+}
+fn service_executable(
+    _app: &tauri::App,
+) -> std::result::Result<PathBuf, Box<dyn std::error::Error>> {
+    #[cfg(debug_assertions)]
+    {
+        return Ok(std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/debug/atimage-service"));
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let name = if cfg!(windows) {
+            "atimage-service.exe"
+        } else {
+            "atimage-service"
+        };
+        let executable = std::env::current_exe()?;
+        let sibling = executable.parent().ok_or_else(policy_error)?.join(name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+        Ok(_app.path().resource_dir()?.join(name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resource_release_is_forwarded_after_the_service_resource_is_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let supervisor = ServiceSupervisor::new(
+            root.path().join("endpoint"),
+            root.path().into(),
+            root.path().join("unused"),
+            "test",
+            "1",
+            Duration::from_secs(1),
+        );
+        let service = StandaloneService::new(supervisor);
+        let resources = ResourceSessions::new(root.path().into());
+        let release = json!({"type":"image.resource.release","resourceId":"gone"});
+        let forwarded = tauri::async_runtime::block_on(with_resource_urls(
+            &service,
+            &resources,
+            "main",
+            release.clone(),
+        ))
+        .unwrap();
+        assert_eq!(forwarded, release);
+    }
+}

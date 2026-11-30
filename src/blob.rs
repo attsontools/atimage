@@ -147,6 +147,21 @@ impl BlobStore {
         Ok(())
     }
 
+    pub fn shutdown(&self) -> Result<(), ImageError> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| blob_error("IMAGE_BLOB_IO_FAILED"))?;
+        let mut failed = false;
+        for (_, session) in sessions.drain() {
+            failed |= fs::remove_file(session.path).is_err();
+        }
+        if failed {
+            return Err(blob_error("IMAGE_BLOB_IO_FAILED"));
+        }
+        Ok(())
+    }
+
     fn finish_session(
         &self,
         session: BlobSession,

@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -24,10 +24,12 @@ use crate::shortcuts::{self, ShortcutEnvironment};
 use crate::ImageError;
 
 pub struct ImageService {
+    lifecycle: RwLock<bool>,
     settings: Mutex<SettingsStore>,
     resources: Arc<ResourceRegistry>,
     blobs: BlobStore,
     processor: ImageProcessor,
+    selections: Arc<dyn SelectionResolver>,
     capture: Option<CaptureEngine>,
     events: Arc<EventQueue>,
     shortcut_environment: ShortcutEnvironment,
@@ -37,6 +39,29 @@ pub struct ImageService {
 }
 
 impl ImageService {
+    pub fn with_system_dependencies(
+        root: impl AsRef<Path>,
+        generation: impl Into<String>,
+    ) -> Result<Self, ImageError> {
+        let root = root.as_ref();
+        Self::with_dependencies(
+            root,
+            generation,
+            Arc::new(crate::selections::DialogSelections::default()),
+            None,
+            Some((
+                Arc::new(crate::imaging::capture::SystemCaptureBackend::new(root)?),
+                Arc::new(crate::imaging::clipboard::SystemClipboardWriter),
+            )),
+            None,
+            if cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                ShortcutEnvironment::wayland()
+            } else {
+                ShortcutEnvironment::default()
+            },
+        )
+    }
+
     pub fn new(root: impl AsRef<Path>, generation: impl Into<String>) -> Result<Self, ImageError> {
         let root = root.as_ref();
         Self::with_processing_dependencies(root, generation, Arc::new(UnavailableSelections))
@@ -165,8 +190,8 @@ impl ImageService {
             events.clone(),
         );
         let processor = match ocr {
-            Some(ocr) => ImageProcessor::with_ocr(selections, resources.clone(), ocr),
-            None => ImageProcessor::new(selections, resources.clone()),
+            Some(ocr) => ImageProcessor::with_ocr(selections.clone(), resources.clone(), ocr),
+            None => ImageProcessor::new(selections.clone(), resources.clone()),
         };
         let capture = capture_dependencies.map(|(backend, clipboard)| {
             CaptureEngine::new(backend, clipboard, resources.clone(), events.clone())
@@ -174,10 +199,12 @@ impl ImageService {
         let settings = SettingsStore::open(root)?;
         shortcuts::validate_pair(&settings.get())?;
         Ok(Self {
+            lifecycle: RwLock::new(false),
             settings: Mutex::new(settings),
             resources,
             blobs,
             processor,
+            selections,
             capture,
             events,
             shortcut_environment,
@@ -197,6 +224,13 @@ impl ImageService {
         params: Value,
         now_ms: u64,
     ) -> Result<Value, ImageError> {
+        let stopped = self.lifecycle.read().map_err(|_| service_error())?;
+        if *stopped {
+            return Err(ImageError::new(
+                "IMAGE_SERVICE_STOPPED",
+                "Image service has stopped",
+            ));
+        }
         let request = parse_request(method, params)?;
         let _recording_guard = if method.starts_with("image.recording.") {
             let guard = self.recording_gate.lock().map_err(|_| service_error())?;
@@ -347,6 +381,42 @@ impl ImageService {
             }
         };
         Ok(response)
+    }
+
+    pub fn grant_selection(
+        &self,
+        kind: &str,
+        path: std::path::PathBuf,
+    ) -> Result<String, ImageError> {
+        self.selections.grant(kind, path)
+    }
+
+    pub fn resource_descriptor(&self, id: &str) -> Result<Value, ImageError> {
+        let descriptor = self
+            .resources
+            .resolve_current(&id.to_string().into(), now_ms())?;
+        Ok(
+            json!({"resourceId":id,"path":descriptor.path,"mime":descriptor.mime,"byteLength":descriptor.byte_length,"generation":descriptor.generation,"expiresAtMs":descriptor.expires_at_ms}),
+        )
+    }
+
+    pub fn subscribe(&self) -> tokio::sync::broadcast::Receiver<Value> {
+        self.events.subscribe()
+    }
+
+    pub fn shutdown(&self) -> Result<(), ImageError> {
+        let mut stopped = self.lifecycle.write().map_err(|_| service_error())?;
+        if *stopped {
+            return Ok(());
+        }
+        *stopped = true;
+        let recording = self.shutdown_recording();
+        let blobs = self.blobs.shutdown();
+        let resources = self.resources.shutdown();
+        let shortcuts = self
+            .events
+            .emit(json!({"type":"host.shortcuts.sync", "entries":[]}));
+        recording.and(blobs).and(resources).and(shortcuts)
     }
 
     pub fn resources(&self) -> &Arc<ResourceRegistry> {

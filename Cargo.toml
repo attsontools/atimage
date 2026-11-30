@@ -7,7 +7,13 @@ edition = "2021"
 name = "atimage"
 path = "src/lib.rs"
 
+[[bin]]
+name = "atimage-service"
+path = "src/main.rs"
+
 [dependencies]
+fs2 = "=0.4.3"
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 base64 = "=0.22.1"
 hex = "=0.4.3"
 image = "=0.25.10"

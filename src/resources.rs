@@ -125,6 +125,18 @@ impl ResourceRegistry {
         self.resolve(resource_id, &self.generation, now_ms)
     }
 
+    pub fn shutdown(&self) -> Result<(), ImageError> {
+        let mut entries = self.entries.lock().map_err(|_| resource_error())?;
+        let mut failed = false;
+        for (_, entry) in entries.drain() {
+            failed |= fs::remove_file(entry.path).is_err();
+        }
+        if failed {
+            return Err(resource_error());
+        }
+        Ok(())
+    }
+
     pub fn release(&self, resource_id: &ResourceId) -> Result<(), ImageError> {
         let descriptor = self
             .entries

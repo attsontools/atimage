@@ -22,28 +22,39 @@ describe('standalone image host', () => {
     });
   });
 
-  it('returns path-private selections to the UI', async () => {
-    const host = createStandaloneHost({
-      invoke: vi.fn(async () => undefined),
-      listen: vi.fn(async () => () => undefined),
-      open: vi.fn(async (options) => options.directory
-        ? '/tmp/output'
-        : ['/tmp/a.png', '/tmp/b.webp']),
-      save: vi.fn(async () => '/tmp/export.png')
+  it('uses native dialogs and opaque selection grants', async () => {
+    const invoke = vi.fn(async (command: string) => {
+      if (command === 'image_pick_files') return [{ token: 'opaque-file', name: 'a.png', mime: 'image/png' }];
+      if (command === 'image_pick_directory') return { token: 'opaque-directory', name: 'output' };
+      if (command === 'image_pick_save_path') return { token: 'opaque-save', name: 'export.png' };
+      return undefined;
     });
+    const open = vi.fn(async () => null);
+    const save = vi.fn(async () => null);
+    const host = createStandaloneHost({ invoke, listen: vi.fn(async () => () => undefined), open, save });
+    await expect(host.pickFiles({ multiple: true })).resolves.toEqual([{ token: 'opaque-file', name: 'a.png', mime: 'image/png' }]);
+    await expect(host.pickDirectory()).resolves.toEqual({ token: 'opaque-directory', name: 'output' });
+    await expect(host.pickSavePath({ suggestedName: 'export.png' })).resolves.toEqual({ token: 'opaque-save', name: 'export.png' });
+    expect(invoke).toHaveBeenCalledWith('image_pick_files', { multiple: true });
+    expect(invoke).toHaveBeenCalledWith('image_pick_directory');
+    expect(invoke).toHaveBeenCalledWith('image_pick_save_path', { suggestedName: 'export.png' });
+    expect(open).not.toHaveBeenCalled();
+    expect(save).not.toHaveBeenCalled();
+    await host.dispose();
+    expect(invoke).not.toHaveBeenCalledWith('image_service_disconnect');
+  });
 
-    await expect(host.pickFiles({ multiple: true })).resolves.toEqual([
-      { token: '/tmp/a.png', name: 'a.png', mime: 'image/png' },
-      { token: '/tmp/b.webp', name: 'b.webp', mime: 'image/webp' }
-    ]);
-    await expect(host.pickDirectory()).resolves.toEqual({
-      token: '/tmp/output',
-      name: 'output'
+  it('requests activation only after the native event listener is registered', async () => {
+    const calls: string[] = [];
+    const host = createStandaloneHost({
+      invoke: vi.fn(async (command) => { calls.push(command); }),
+      listen: vi.fn(async () => { calls.push('listen'); return () => undefined; }),
+      open: vi.fn(async () => null), save: vi.fn(async () => null)
     });
-    await expect(host.pickSavePath({ suggestedName: 'export.png' })).resolves.toEqual({
-      token: '/tmp/export.png',
-      name: 'export.png'
-    });
+    host.onEvent(() => undefined);
+    await Promise.resolve(); await Promise.resolve();
+    expect(calls).toEqual(['listen', 'image_window_ready']);
+    await host.dispose();
   });
 
   it('subscribes to the standalone service event', async () => {

@@ -3,5 +3,8 @@ dist/
 dist-plugin/
 target/
 src-tauri/target/
+src-tauri/gen/
 artifacts/
 *.atpkg
+src-tauri/binaries/*
+!src-tauri/binaries/.gitkeep
