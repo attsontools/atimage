@@ -65,3 +65,18 @@ fn rejects_invalid_shortcuts_without_replacing_the_previous_settings() {
         "CommandOrControl+Shift+A"
     );
 }
+
+#[test]
+fn rejects_conflicting_shortcuts_without_replacing_the_previous_settings() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut store = SettingsStore::open(directory.path()).unwrap();
+
+    let error = store
+        .set_capture_shortcut("CommandOrControl+Shift+R")
+        .unwrap_err();
+    assert_eq!(error.code, "IMAGE_SHORTCUT_CONFLICT");
+    assert_eq!(store.get().capture_shortcut, "CommandOrControl+Shift+A");
+
+    let reopened = SettingsStore::open(directory.path()).unwrap();
+    assert_eq!(reopened.get().capture_shortcut, "CommandOrControl+Shift+A");
+}

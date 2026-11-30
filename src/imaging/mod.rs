@@ -1,7 +1,10 @@
+pub mod capture;
+pub mod clipboard;
 pub mod compress;
 pub mod convert;
 pub mod exif;
 pub mod ocr;
+pub mod windows;
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -52,6 +55,10 @@ impl ImageProcessor {
         }
     }
 
+    pub fn ocr_available(&self) -> bool {
+        self.ocr.is_some()
+    }
+
     pub fn compress(
         &self,
         params: BatchProcessParams,
@@ -83,6 +90,23 @@ impl ImageProcessor {
         load_image(&selected.path)?;
         Ok(ocr::OcrResponse {
             text: engine.recognize(&selected.path, &params.languages)?,
+        })
+    }
+
+    pub fn run_ocr_resource(
+        &self,
+        resource_id: &crate::models::ResourceId,
+        languages: &str,
+        now_ms: u64,
+    ) -> Result<ocr::OcrResponse, ImageError> {
+        let engine = self.ocr.as_ref().ok_or_else(|| {
+            ImageError::new("IMAGE_OCR_UNAVAILABLE", "Image OCR runtime is unavailable")
+        })?;
+        engine.validate_languages(languages)?;
+        let descriptor = self.resources.resolve_current(resource_id, now_ms)?;
+        load_image(&descriptor.path)?;
+        Ok(ocr::OcrResponse {
+            text: engine.recognize(&descriptor.path, languages)?,
         })
     }
 

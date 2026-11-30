@@ -54,17 +54,27 @@ impl SettingsStore {
         validate_shortcut(shortcut)?;
         let mut next = self.settings.clone();
         next.capture_shortcut = shortcut.to_string();
-        self.persist(&next)?;
-        self.settings = next;
-        Ok(())
+        self.replace(next)
     }
 
     pub fn set_recording_shortcut(&mut self, shortcut: &str) -> Result<(), ImageError> {
         validate_shortcut(shortcut)?;
         let mut next = self.settings.clone();
         next.recording_shortcut = shortcut.to_string();
-        self.persist(&next)?;
-        self.settings = next;
+        self.replace(next)
+    }
+
+    pub fn replace(&mut self, settings: ImageSettings) -> Result<(), ImageError> {
+        validate_shortcut(&settings.capture_shortcut)?;
+        validate_shortcut(&settings.recording_shortcut)?;
+        if settings.capture_shortcut == settings.recording_shortcut {
+            return Err(ImageError::new(
+                "IMAGE_SHORTCUT_CONFLICT",
+                "Image shortcuts must be unique",
+            ));
+        }
+        self.persist(&settings)?;
+        self.settings = settings;
         Ok(())
     }
 
@@ -85,23 +95,46 @@ impl SettingsStore {
 }
 
 fn validate_shortcut(shortcut: &str) -> Result<(), ImageError> {
-    if shortcut.chars().count() > 128 || shortcut.chars().any(char::is_control) {
+    if shortcut.trim() != shortcut
+        || shortcut.chars().count() > 128
+        || shortcut.chars().any(char::is_control)
+    {
         return Err(shortcut_error());
     }
     let parts = shortcut.split('+').collect::<Vec<_>>();
-    if parts.len() < 2 || parts.iter().any(|part| part.is_empty()) {
+    if !(2..=6).contains(&parts.len()) || parts.iter().any(|part| part.is_empty()) {
         return Err(shortcut_error());
     }
-    let has_modifier = parts[..parts.len() - 1].iter().any(|part| {
-        matches!(
-            *part,
-            "CommandOrControl" | "Command" | "Control" | "Shift" | "Alt" | "Super"
-        )
-    });
-    if !has_modifier || parts.last().is_some_and(|key| key.len() > 32) {
+    let modifiers = &parts[..parts.len() - 1];
+    if modifiers.iter().any(|part| !is_modifier(part)) {
+        return Err(shortcut_error());
+    }
+    let mut unique = std::collections::HashSet::new();
+    if !modifiers.iter().all(|modifier| unique.insert(*modifier)) {
+        return Err(shortcut_error());
+    }
+    let key = parts.last().copied().unwrap_or_default();
+    if is_modifier(key)
+        || key.len() > 32
+        || key.chars().any(char::is_whitespace)
+        || !key.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || matches!(
+                    character,
+                    '-' | '=' | '[' | ']' | ';' | '\'' | ',' | '.' | '/'
+                )
+        })
+    {
         return Err(shortcut_error());
     }
     Ok(())
+}
+
+fn is_modifier(value: &str) -> bool {
+    matches!(
+        value,
+        "CommandOrControl" | "Command" | "Control" | "Shift" | "Alt" | "Super"
+    )
 }
 
 fn shortcut_error() -> ImageError {

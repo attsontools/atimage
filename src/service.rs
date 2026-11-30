@@ -6,12 +6,16 @@ use serde::Serialize;
 use serde_json::{json, Value};
 
 use crate::blob::BlobStore;
+use crate::events::EventQueue;
+use crate::imaging::capture::{CaptureBackend, CaptureEngine};
+use crate::imaging::clipboard::ClipboardWriter;
 use crate::imaging::ocr::OcrEngine;
 use crate::imaging::ImageProcessor;
 use crate::protocol::{parse_request, ImageRequest};
 use crate::resources::ResourceRegistry;
 use crate::selections::{SelectionResolver, UnavailableSelections};
 use crate::settings::SettingsStore;
+use crate::shortcuts::{self, ShortcutEnvironment};
 use crate::ImageError;
 
 pub struct ImageService {
@@ -19,6 +23,9 @@ pub struct ImageService {
     resources: Arc<ResourceRegistry>,
     blobs: BlobStore,
     processor: ImageProcessor,
+    capture: Option<CaptureEngine>,
+    events: Arc<EventQueue>,
+    shortcut_environment: ShortcutEnvironment,
 }
 
 impl ImageService {
@@ -32,7 +39,14 @@ impl ImageService {
         generation: impl Into<String>,
         selections: Arc<dyn SelectionResolver>,
     ) -> Result<Self, ImageError> {
-        Self::with_dependencies(root, generation, selections, None)
+        Self::with_dependencies(
+            root,
+            generation,
+            selections,
+            None,
+            None,
+            ShortcutEnvironment::default(),
+        )
     }
 
     pub fn with_ocr_dependencies(
@@ -41,7 +55,64 @@ impl ImageService {
         selections: Arc<dyn SelectionResolver>,
         ocr: OcrEngine,
     ) -> Result<Self, ImageError> {
-        Self::with_dependencies(root, generation, selections, Some(ocr))
+        Self::with_dependencies(
+            root,
+            generation,
+            selections,
+            Some(ocr),
+            None,
+            ShortcutEnvironment::default(),
+        )
+    }
+
+    pub fn with_capture_dependencies(
+        root: impl AsRef<Path>,
+        generation: impl Into<String>,
+        selections: Arc<dyn SelectionResolver>,
+        backend: Arc<dyn CaptureBackend>,
+        clipboard: Arc<dyn ClipboardWriter>,
+    ) -> Result<Self, ImageError> {
+        Self::with_dependencies(
+            root,
+            generation,
+            selections,
+            None,
+            Some((backend, clipboard)),
+            ShortcutEnvironment::default(),
+        )
+    }
+
+    pub fn with_capture_and_ocr_dependencies(
+        root: impl AsRef<Path>,
+        generation: impl Into<String>,
+        selections: Arc<dyn SelectionResolver>,
+        backend: Arc<dyn CaptureBackend>,
+        clipboard: Arc<dyn ClipboardWriter>,
+        ocr: OcrEngine,
+    ) -> Result<Self, ImageError> {
+        Self::with_dependencies(
+            root,
+            generation,
+            selections,
+            Some(ocr),
+            Some((backend, clipboard)),
+            ShortcutEnvironment::default(),
+        )
+    }
+
+    pub fn with_shortcut_environment(
+        root: impl AsRef<Path>,
+        generation: impl Into<String>,
+        shortcut_environment: ShortcutEnvironment,
+    ) -> Result<Self, ImageError> {
+        Self::with_dependencies(
+            root,
+            generation,
+            Arc::new(UnavailableSelections),
+            None,
+            None,
+            shortcut_environment,
+        )
     }
 
     fn with_dependencies(
@@ -49,19 +120,30 @@ impl ImageService {
         generation: impl Into<String>,
         selections: Arc<dyn SelectionResolver>,
         ocr: Option<OcrEngine>,
+        capture_dependencies: Option<(Arc<dyn CaptureBackend>, Arc<dyn ClipboardWriter>)>,
+        shortcut_environment: ShortcutEnvironment,
     ) -> Result<Self, ImageError> {
         let root = root.as_ref();
         let resources = Arc::new(ResourceRegistry::new(root, generation)?);
         let blobs = BlobStore::new(root, resources.clone())?;
+        let events = Arc::new(EventQueue::default());
         let processor = match ocr {
             Some(ocr) => ImageProcessor::with_ocr(selections, resources.clone(), ocr),
             None => ImageProcessor::new(selections, resources.clone()),
         };
+        let capture = capture_dependencies.map(|(backend, clipboard)| {
+            CaptureEngine::new(backend, clipboard, resources.clone(), events.clone())
+        });
+        let settings = SettingsStore::open(root)?;
+        shortcuts::validate_pair(&settings.get())?;
         Ok(Self {
-            settings: Mutex::new(SettingsStore::open(root)?),
+            settings: Mutex::new(settings),
             resources,
             blobs,
             processor,
+            capture,
+            events,
+            shortcut_environment,
         })
     }
 
@@ -89,23 +171,44 @@ impl ImageService {
             }
             ImageRequest::CaptureShortcutGet(_) => {
                 let settings = self.settings.lock().map_err(|_| service_error())?.get();
-                shortcut_response(settings.capture_shortcut, "CommandOrControl+Shift+A")
+                shortcuts::response(
+                    settings.capture_shortcut,
+                    "CommandOrControl+Shift+A",
+                    &self.shortcut_environment,
+                )
             }
             ImageRequest::CaptureShortcutSet(params) => {
                 let mut settings = self.settings.lock().map_err(|_| service_error())?;
-                settings.set_capture_shortcut(&params.shortcut)?;
-                shortcut_response(settings.get().capture_shortcut, "CommandOrControl+Shift+A")
+                let mut next = settings.get();
+                next.capture_shortcut = params.shortcut;
+                shortcuts::validate_pair(&next)?;
+                settings.replace(next.clone())?;
+                self.events.emit(shortcuts::sync_event(&next))?;
+                shortcuts::response(
+                    next.capture_shortcut,
+                    "CommandOrControl+Shift+A",
+                    &self.shortcut_environment,
+                )
             }
             ImageRequest::RecordingShortcutGet(_) => {
                 let settings = self.settings.lock().map_err(|_| service_error())?.get();
-                shortcut_response(settings.recording_shortcut, "CommandOrControl+Shift+R")
+                shortcuts::response(
+                    settings.recording_shortcut,
+                    "CommandOrControl+Shift+R",
+                    &self.shortcut_environment,
+                )
             }
             ImageRequest::RecordingShortcutSet(params) => {
                 let mut settings = self.settings.lock().map_err(|_| service_error())?;
-                settings.set_recording_shortcut(&params.shortcut)?;
-                shortcut_response(
-                    settings.get().recording_shortcut,
+                let mut next = settings.get();
+                next.recording_shortcut = params.shortcut;
+                shortcuts::validate_pair(&next)?;
+                settings.replace(next.clone())?;
+                self.events.emit(shortcuts::sync_event(&next))?;
+                shortcuts::response(
+                    next.recording_shortcut,
                     "CommandOrControl+Shift+R",
+                    &self.shortcut_environment,
                 )
             }
             ImageRequest::Compress(params) => to_value(self.processor.compress(params)?)?,
@@ -117,16 +220,29 @@ impl ImageService {
                 to_value(self.processor.write_output(params, now_ms)?)?
             }
             ImageRequest::OcrRun(params) => to_value(self.processor.run_ocr(params)?)?,
-            ImageRequest::CaptureCapabilities(_)
-            | ImageRequest::CapturePrepare(_)
-            | ImageRequest::CaptureCommit(_)
-            | ImageRequest::CaptureOcr(_)
-            | ImageRequest::CapturePin(_)
-            | ImageRequest::ClipboardCopy(_) => {
-                return Err(ImageError::new(
-                    "IMAGE_CAPTURE_NOT_IMPLEMENTED",
-                    "Image capture is not implemented",
-                ))
+            ImageRequest::CaptureCapabilities(_) => json!({
+                "screenshot": self.capture.is_some(),
+                "ocr": self.processor.ocr_available()
+            }),
+            ImageRequest::CapturePrepare(params) => {
+                to_value(self.capture()?.prepare(params.mode, now_ms)?)?
+            }
+            ImageRequest::CaptureCommit(params) => {
+                to_value(self.capture()?.commit(&params.resource_id, now_ms)?)?
+            }
+            ImageRequest::CaptureOcr(params) => to_value(self.processor.run_ocr_resource(
+                &params.resource_id,
+                "eng+chi_sim",
+                now_ms,
+            )?)?,
+            ImageRequest::CapturePin(params) => {
+                self.capture()?.pin(&params.resource_id, now_ms)?;
+                Value::Null
+            }
+            ImageRequest::ClipboardCopy(params) => {
+                self.capture()?
+                    .copy_to_clipboard(&params.resource_id, now_ms)?;
+                Value::Null
             }
             ImageRequest::RecordingCapabilities(_)
             | ImageRequest::RecordingPrepare(_)
@@ -153,16 +269,24 @@ impl ImageService {
     pub fn resources(&self) -> &Arc<ResourceRegistry> {
         &self.resources
     }
-}
 
-fn shortcut_response(shortcut: String, default_shortcut: &str) -> Value {
-    json!({
-        "shortcut": shortcut,
-        "defaultShortcut": default_shortcut,
-        "unavailableReason": Value::Null,
-        "systemShortcutCommand": Value::Null,
-        "registrationError": Value::Null
-    })
+    pub fn take_events(&self) -> Result<Vec<Value>, ImageError> {
+        self.events.take()
+    }
+
+    pub fn emit_handshake_events(&self) -> Result<(), ImageError> {
+        let settings = self.settings.lock().map_err(|_| service_error())?.get();
+        self.events.emit(shortcuts::sync_event(&settings))
+    }
+
+    fn capture(&self) -> Result<&CaptureEngine, ImageError> {
+        self.capture.as_ref().ok_or_else(|| {
+            ImageError::new(
+                "IMAGE_CAPTURE_NOT_IMPLEMENTED",
+                "Image capture is not implemented",
+            )
+        })
+    }
 }
 
 fn to_value<T: Serialize>(value: T) -> Result<Value, ImageError> {

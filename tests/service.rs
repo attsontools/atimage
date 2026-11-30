@@ -203,10 +203,15 @@ fn dispatches_implemented_and_pending_domain_methods_to_explicit_handlers() {
         .unwrap_err();
     assert_eq!(error.code, "IMAGE_SELECTION_INVALID");
 
-    let error = service
+    let capabilities = service
         .request_at("image.capture.capabilities", json!({}), 1_000)
+        .unwrap();
+    assert_eq!(capabilities, json!({ "screenshot": false, "ocr": false }));
+
+    let error = service
+        .request_at("image.recording.capabilities", json!({}), 1_000)
         .unwrap_err();
-    assert_eq!(error.code, "IMAGE_CAPTURE_NOT_IMPLEMENTED");
+    assert_eq!(error.code, "IMAGE_RECORDING_NOT_IMPLEMENTED");
 
     let error = service
         .request_at("image.unknown", json!({}), 1_000)
