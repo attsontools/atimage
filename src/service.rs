@@ -12,6 +12,11 @@ use crate::imaging::clipboard::ClipboardWriter;
 use crate::imaging::ocr::OcrEngine;
 use crate::imaging::ImageProcessor;
 use crate::protocol::{parse_request, ImageRequest};
+use crate::recording::chunks::RecordingChunkStore;
+use crate::recording::engine::RecordingEngine;
+use crate::recording::native::NativeRecordingBackend;
+#[cfg(not(target_os = "linux"))]
+use crate::recording::native::UnavailableNativeBackend;
 use crate::resources::ResourceRegistry;
 use crate::selections::{SelectionResolver, UnavailableSelections};
 use crate::settings::SettingsStore;
@@ -26,6 +31,9 @@ pub struct ImageService {
     capture: Option<CaptureEngine>,
     events: Arc<EventQueue>,
     shortcut_environment: ShortcutEnvironment,
+    recording_gate: Mutex<bool>,
+    recording_chunks: RecordingChunkStore,
+    recording: RecordingEngine,
 }
 
 impl ImageService {
@@ -45,6 +53,7 @@ impl ImageService {
             selections,
             None,
             None,
+            None,
             ShortcutEnvironment::default(),
         )
     }
@@ -60,6 +69,7 @@ impl ImageService {
             generation,
             selections,
             Some(ocr),
+            None,
             None,
             ShortcutEnvironment::default(),
         )
@@ -78,6 +88,7 @@ impl ImageService {
             selections,
             None,
             Some((backend, clipboard)),
+            None,
             ShortcutEnvironment::default(),
         )
     }
@@ -96,6 +107,7 @@ impl ImageService {
             selections,
             Some(ocr),
             Some((backend, clipboard)),
+            None,
             ShortcutEnvironment::default(),
         )
     }
@@ -111,7 +123,25 @@ impl ImageService {
             Arc::new(UnavailableSelections),
             None,
             None,
+            None,
             shortcut_environment,
+        )
+    }
+
+    pub fn with_recording_dependencies(
+        root: impl AsRef<Path>,
+        generation: impl Into<String>,
+        selections: Arc<dyn SelectionResolver>,
+        backend: Arc<dyn NativeRecordingBackend>,
+    ) -> Result<Self, ImageError> {
+        Self::with_dependencies(
+            root,
+            generation,
+            selections,
+            None,
+            None,
+            Some(backend),
+            ShortcutEnvironment::default(),
         )
     }
 
@@ -121,12 +151,19 @@ impl ImageService {
         selections: Arc<dyn SelectionResolver>,
         ocr: Option<OcrEngine>,
         capture_dependencies: Option<(Arc<dyn CaptureBackend>, Arc<dyn ClipboardWriter>)>,
+        recording_backend: Option<Arc<dyn NativeRecordingBackend>>,
         shortcut_environment: ShortcutEnvironment,
     ) -> Result<Self, ImageError> {
         let root = root.as_ref();
         let resources = Arc::new(ResourceRegistry::new(root, generation)?);
         let blobs = BlobStore::new(root, resources.clone())?;
+        let recording_chunks = RecordingChunkStore::new(root, resources.clone())?;
         let events = Arc::new(EventQueue::default());
+        let recording = RecordingEngine::new(
+            recording_backend.unwrap_or_else(default_recording_backend),
+            resources.clone(),
+            events.clone(),
+        );
         let processor = match ocr {
             Some(ocr) => ImageProcessor::with_ocr(selections, resources.clone(), ocr),
             None => ImageProcessor::new(selections, resources.clone()),
@@ -144,6 +181,9 @@ impl ImageService {
             capture,
             events,
             shortcut_environment,
+            recording_gate: Mutex::new(false),
+            recording_chunks,
+            recording,
         })
     }
 
@@ -157,7 +197,17 @@ impl ImageService {
         params: Value,
         now_ms: u64,
     ) -> Result<Value, ImageError> {
-        let response = match parse_request(method, params)? {
+        let request = parse_request(method, params)?;
+        let _recording_guard = if method.starts_with("image.recording.") {
+            let guard = self.recording_gate.lock().map_err(|_| service_error())?;
+            if *guard {
+                return Err(recording_state_error());
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        let response = match request {
             ImageRequest::BlobBegin(params) => {
                 json!({ "sessionId": self.blobs.begin(params, now_ms)?.as_str() })
             }
@@ -244,23 +294,56 @@ impl ImageService {
                     .copy_to_clipboard(&params.resource_id, now_ms)?;
                 Value::Null
             }
-            ImageRequest::RecordingCapabilities(_)
-            | ImageRequest::RecordingPrepare(_)
-            | ImageRequest::RecordingStart(_)
-            | ImageRequest::RecordingPause(_)
-            | ImageRequest::RecordingResume(_)
-            | ImageRequest::RecordingStop(_)
-            | ImageRequest::RecordingCancel(_)
-            | ImageRequest::RecordingFileBegin(_)
-            | ImageRequest::RecordingFileAppend(_)
-            | ImageRequest::RecordingFileFinish(_)
-            | ImageRequest::RecordingFileCancel(_)
-            | ImageRequest::RecordingSave(_)
-            | ImageRequest::RecordingDiscard(_) => {
-                return Err(ImageError::new(
-                    "IMAGE_RECORDING_NOT_IMPLEMENTED",
-                    "Image recording is not implemented",
-                ))
+            ImageRequest::RecordingFileBegin(params) => {
+                if self.recording.has_active()? {
+                    return Err(recording_active_error());
+                }
+                json!({ "sessionId": self.recording_chunks.begin(params)? })
+            }
+            ImageRequest::RecordingFileAppend(params) => {
+                json!({ "bytesWritten": self.recording_chunks.append(params)? })
+            }
+            ImageRequest::RecordingFileFinish(params) => {
+                let resource = self.recording_chunks.finish(params, now_ms)?;
+                self.recording.complete_external(resource.clone())?;
+                to_value(resource)?
+            }
+            ImageRequest::RecordingFileCancel(params) => {
+                self.recording_chunks.cancel(&params.session_id)?;
+                Value::Null
+            }
+            ImageRequest::RecordingCapabilities(_) => to_value(self.recording.capabilities())?,
+            ImageRequest::RecordingPrepare(params) => {
+                if self.recording_chunks.has_active()? {
+                    return Err(recording_active_error());
+                }
+                to_value(self.recording.prepare(params, now_ms)?)?
+            }
+            ImageRequest::RecordingStart(params) => {
+                self.recording.start(params)?;
+                Value::Null
+            }
+            ImageRequest::RecordingPause(params) => {
+                self.recording.pause(params)?;
+                Value::Null
+            }
+            ImageRequest::RecordingResume(params) => {
+                self.recording.resume(params)?;
+                Value::Null
+            }
+            ImageRequest::RecordingStop(params) => to_value(self.recording.stop(params, now_ms)?)?,
+            ImageRequest::RecordingCancel(params) => {
+                self.recording.cancel(params)?;
+                Value::Null
+            }
+            ImageRequest::RecordingSave(params) => {
+                self.recording
+                    .validate_resource(&params.resource_id, now_ms)?;
+                to_value(self.processor.write_output(params, now_ms)?)?
+            }
+            ImageRequest::RecordingDiscard(params) => {
+                self.recording.discard(params, now_ms)?;
+                Value::Null
             }
         };
         Ok(response)
@@ -276,7 +359,20 @@ impl ImageService {
 
     pub fn emit_handshake_events(&self) -> Result<(), ImageError> {
         let settings = self.settings.lock().map_err(|_| service_error())?.get();
-        self.events.emit(shortcuts::sync_event(&settings))
+        self.events.emit(shortcuts::sync_event(&settings))?;
+        self.recording.replay_completed()
+    }
+
+    pub fn shutdown_recording(&self) -> Result<(), ImageError> {
+        let mut closed = self.recording_gate.lock().map_err(|_| service_error())?;
+        if *closed {
+            return Ok(());
+        }
+        *closed = true;
+        for session_id in self.recording_chunks.shutdown()? {
+            self.recording.interrupt_external(&session_id)?;
+        }
+        self.recording.shutdown()
     }
 
     fn capture(&self) -> Result<&CaptureEngine, ImageError> {
@@ -303,4 +399,28 @@ fn now_ms() -> u64 {
 
 fn service_error() -> ImageError {
     ImageError::new("IMAGE_SERVICE_FAILED", "Image service operation failed")
+}
+
+fn recording_active_error() -> ImageError {
+    ImageError::new(
+        "IMAGE_RECORDING_ACTIVE",
+        "Another recording is already active",
+    )
+}
+
+fn recording_state_error() -> ImageError {
+    ImageError::new(
+        "IMAGE_RECORDING_STATE_INVALID",
+        "Recording state transition is invalid",
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn default_recording_backend() -> Arc<dyn NativeRecordingBackend> {
+    Arc::new(crate::recording::native::LinuxNativeBackend::default())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn default_recording_backend() -> Arc<dyn NativeRecordingBackend> {
+    Arc::new(UnavailableNativeBackend)
 }

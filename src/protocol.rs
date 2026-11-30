@@ -47,7 +47,7 @@ const MAX_TOKEN_CHARS: usize = 256;
 const MAX_ID_CHARS: usize = 128;
 const MAX_BATCH: usize = 64;
 const MAX_BLOB_BYTES: u64 = 50 * 1024 * 1024;
-const MAX_BASE64_CHARS: usize = 1024 * 1024;
+const MAX_BASE64_CHARS: usize = MAX_ENVELOPE_BYTES;
 const MAX_DIMENSION: u32 = 32_768;
 const MAX_PIXELS: u64 = 100_000_000;
 
@@ -237,6 +237,8 @@ pub struct RecordingFileAppendParams {
 pub struct RecordingFileFinishParams {
     pub session_id: String,
     pub extension: RecordingExtension,
+    pub byte_length: u64,
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -419,8 +421,8 @@ fn validate(request: &ImageRequest) -> Result<(), ImageError> {
         ImageRequest::RecordingFileBegin(params) => {
             validate_text(&params.mime, 128)?;
             let valid = match params.extension {
-                RecordingExtension::Webm => params.mime.starts_with("video/webm"),
-                RecordingExtension::Mp4 => params.mime.starts_with("video/mp4"),
+                RecordingExtension::Webm => recording_mime_matches(&params.mime, "video/webm"),
+                RecordingExtension::Mp4 => recording_mime_matches(&params.mime, "video/mp4"),
             };
             if valid {
                 Ok(())
@@ -432,7 +434,21 @@ fn validate(request: &ImageRequest) -> Result<(), ImageError> {
             validate_id(&params.session_id)?;
             validate_text(&params.base64, MAX_BASE64_CHARS)
         }
-        ImageRequest::RecordingFileFinish(params) => validate_id(&params.session_id),
+        ImageRequest::RecordingFileFinish(params) => {
+            validate_id(&params.session_id)?;
+            if params.byte_length == 0 || params.byte_length > 4 * 1024 * 1024 * 1024 {
+                return Err(invalid_params());
+            }
+            if params.sha256.len() != 64
+                || !params
+                    .sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            {
+                return Err(invalid_params());
+            }
+            Ok(())
+        }
         ImageRequest::CaptureCapabilities(_)
         | ImageRequest::CaptureShortcutGet(_)
         | ImageRequest::RecordingShortcutGet(_)
@@ -501,6 +517,19 @@ fn validate_frame_rate(value: u32) -> Result<(), ImageError> {
     } else {
         Err(invalid_params())
     }
+}
+
+pub(crate) fn recording_mime_matches(value: &str, expected: &str) -> bool {
+    let mut parts = value.split(';');
+    if parts.next() != Some(expected) {
+        return false;
+    }
+    parts.all(|parameter| {
+        let parameter = parameter.trim();
+        parameter
+            .split_once('=')
+            .is_some_and(|(name, value)| !name.trim().is_empty() && !value.trim().is_empty())
+    })
 }
 
 fn invalid_params() -> ImageError {

@@ -296,7 +296,7 @@ pub fn encode_linux_formats(
 }
 
 pub fn decode_png(descriptor: &ResourceDescriptor) -> Result<ClipboardImage, ImageError> {
-    if descriptor.mime != crate::models::ImageMime::Png {
+    if descriptor.mime != crate::models::ResourceMime::Png {
         return Err(ImageError::new(
             "IMAGE_CAPTURE_FORMAT_UNSUPPORTED",
             "Capture resource must be a PNG image",

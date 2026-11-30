@@ -1,4 +1,4 @@
-use atimage::models::{ImageMime, PublicResource, ResourceId};
+use atimage::models::{PublicResource, ResourceId, ResourceMime};
 use atimage::protocol::{parse_request, ImageRequest, IMAGE_METHODS};
 use serde_json::{json, to_value};
 
@@ -112,6 +112,27 @@ fn validates_batches_quality_dimensions_and_state_ids() {
 }
 
 #[test]
+fn validates_recording_media_types_without_prefix_confusion() {
+    assert!(matches!(
+        parse_request(
+            "image.recording.file.begin",
+            json!({ "mime": "video/webm;codecs=vp9,opus", "extension": "webm" }),
+        )
+        .unwrap(),
+        ImageRequest::RecordingFileBegin(_)
+    ));
+    assert_eq!(
+        parse_request(
+            "image.recording.file.begin",
+            json!({ "mime": "video/webm-invalid", "extension": "webm" }),
+        )
+        .unwrap_err()
+        .code,
+        "IMAGE_INVALID_PARAMS"
+    );
+}
+
+#[test]
 fn parses_mime_enums_and_never_serializes_resource_paths() {
     assert!(matches!(
         parse_request(
@@ -133,7 +154,7 @@ fn parses_mime_enums_and_never_serializes_resource_paths() {
 
     let value = to_value(PublicResource {
         resource_id: ResourceId::from("resource-1"),
-        mime: ImageMime::Png,
+        mime: ResourceMime::Png,
         byte_length: 42,
         width: 2,
         height: 3,

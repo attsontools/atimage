@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::models::{ImageMime, PublicResource, ResourceId};
+use crate::models::{PublicResource, ResourceId, ResourceMime};
 use crate::ImageError;
 
 #[derive(Debug, Clone)]
 pub struct ResourceDescriptor {
     pub path: PathBuf,
-    pub mime: ImageMime,
+    pub mime: ResourceMime,
     pub byte_length: u64,
     pub width: u32,
     pub height: u32,
@@ -40,25 +40,26 @@ impl ResourceRegistry {
         &self.resource_root
     }
 
-    pub fn register(
+    pub fn register<M: Into<ResourceMime>>(
         &self,
         path: impl AsRef<Path>,
-        mime: ImageMime,
+        mime: M,
         now_ms: u64,
         ttl: Duration,
     ) -> Result<PublicResource, ImageError> {
         self.register_with_dimensions(path, mime, 0, 0, now_ms, ttl)
     }
 
-    pub fn register_with_dimensions(
+    pub fn register_with_dimensions<M: Into<ResourceMime>>(
         &self,
         path: impl AsRef<Path>,
-        mime: ImageMime,
+        mime: M,
         width: u32,
         height: u32,
         now_ms: u64,
         ttl: Duration,
     ) -> Result<PublicResource, ImageError> {
+        let mime = mime.into();
         let path = path.as_ref().canonicalize().map_err(|_| resource_error())?;
         if !path.starts_with(&self.resource_root) {
             return Err(resource_error());

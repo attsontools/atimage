@@ -208,10 +208,18 @@ fn dispatches_implemented_and_pending_domain_methods_to_explicit_handlers() {
         .unwrap();
     assert_eq!(capabilities, json!({ "screenshot": false, "ocr": false }));
 
-    let error = service
+    let recording_capabilities = service
         .request_at("image.recording.capabilities", json!({}), 1_000)
-        .unwrap_err();
-    assert_eq!(error.code, "IMAGE_RECORDING_NOT_IMPLEMENTED");
+        .unwrap();
+    assert_eq!(
+        recording_capabilities,
+        json!({
+            "supported": false,
+            "systemAudioSupported": true,
+            "microphoneSupported": true,
+            "windowSupported": true
+        })
+    );
 
     let error = service
         .request_at("image.unknown", json!({}), 1_000)
@@ -312,7 +320,12 @@ fn routes_every_declared_method_without_falling_through_to_method_not_found() {
         ),
         (
             "image.recording.file.finish",
-            json!({ "sessionId": "recording", "extension": "webm" }),
+            json!({
+                "sessionId": "recording",
+                "extension": "webm",
+                "byteLength": 1,
+                "sha256": "0".repeat(64)
+            }),
         ),
         (
             "image.recording.file.cancel",

@@ -3,6 +3,7 @@ pub mod events;
 pub mod imaging;
 pub mod models;
 pub mod protocol;
+pub mod recording;
 pub mod resources;
 pub mod selections;
 pub mod service;
