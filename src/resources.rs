@@ -1,0 +1,135 @@
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use crate::models::{ImageMime, PublicResource, ResourceId};
+use crate::ImageError;
+
+#[derive(Debug, Clone)]
+pub struct ResourceDescriptor {
+    pub path: PathBuf,
+    pub mime: ImageMime,
+    pub byte_length: u64,
+    pub width: u32,
+    pub height: u32,
+    pub generation: String,
+    pub expires_at_ms: u64,
+}
+
+pub struct ResourceRegistry {
+    resource_root: PathBuf,
+    generation: String,
+    entries: Mutex<HashMap<ResourceId, ResourceDescriptor>>,
+}
+
+impl ResourceRegistry {
+    pub fn new(root: impl AsRef<Path>, generation: impl Into<String>) -> Result<Self, ImageError> {
+        let resource_root = root.as_ref().join("resources");
+        fs::create_dir_all(&resource_root).map_err(|_| resource_error())?;
+        let resource_root = resource_root.canonicalize().map_err(|_| resource_error())?;
+        Ok(Self {
+            resource_root,
+            generation: generation.into(),
+            entries: Mutex::new(HashMap::new()),
+        })
+    }
+
+    pub fn resource_root(&self) -> &Path {
+        &self.resource_root
+    }
+
+    pub fn register(
+        &self,
+        path: impl AsRef<Path>,
+        mime: ImageMime,
+        now_ms: u64,
+        ttl: Duration,
+    ) -> Result<PublicResource, ImageError> {
+        self.register_with_dimensions(path, mime, 0, 0, now_ms, ttl)
+    }
+
+    pub fn register_with_dimensions(
+        &self,
+        path: impl AsRef<Path>,
+        mime: ImageMime,
+        width: u32,
+        height: u32,
+        now_ms: u64,
+        ttl: Duration,
+    ) -> Result<PublicResource, ImageError> {
+        let path = path.as_ref().canonicalize().map_err(|_| resource_error())?;
+        if !path.starts_with(&self.resource_root) {
+            return Err(resource_error());
+        }
+        let metadata = fs::metadata(&path).map_err(|_| resource_error())?;
+        if !metadata.is_file() {
+            return Err(resource_error());
+        }
+        let resource_id = ResourceId::from(uuid::Uuid::new_v4().to_string());
+        let descriptor = ResourceDescriptor {
+            path,
+            mime,
+            byte_length: metadata.len(),
+            width,
+            height,
+            generation: self.generation.clone(),
+            expires_at_ms: now_ms.saturating_add(ttl.as_millis().min(u128::from(u64::MAX)) as u64),
+        };
+        let public = PublicResource {
+            resource_id: resource_id.clone(),
+            mime,
+            byte_length: descriptor.byte_length,
+            width,
+            height,
+        };
+        self.entries
+            .lock()
+            .map_err(|_| resource_error())?
+            .insert(resource_id, descriptor);
+        Ok(public)
+    }
+
+    pub fn resolve(
+        &self,
+        resource_id: &ResourceId,
+        generation: &str,
+        now_ms: u64,
+    ) -> Result<ResourceDescriptor, ImageError> {
+        let entries = self.entries.lock().map_err(|_| resource_error())?;
+        let descriptor = entries.get(resource_id).ok_or_else(|| {
+            ImageError::new("IMAGE_RESOURCE_NOT_FOUND", "Image resource was not found")
+        })?;
+        if descriptor.generation != generation {
+            return Err(ImageError::new(
+                "IMAGE_RESOURCE_STALE",
+                "Image resource belongs to another generation",
+            ));
+        }
+        if now_ms > descriptor.expires_at_ms {
+            return Err(ImageError::new(
+                "IMAGE_RESOURCE_EXPIRED",
+                "Image resource has expired",
+            ));
+        }
+        Ok(descriptor.clone())
+    }
+
+    pub fn release(&self, resource_id: &ResourceId) -> Result<(), ImageError> {
+        let descriptor = self
+            .entries
+            .lock()
+            .map_err(|_| resource_error())?
+            .remove(resource_id)
+            .ok_or_else(|| {
+                ImageError::new("IMAGE_RESOURCE_NOT_FOUND", "Image resource was not found")
+            })?;
+        fs::remove_file(descriptor.path).map_err(|_| resource_error())?;
+        Ok(())
+    }
+}
+
+fn resource_error() -> ImageError {
+    ImageError::new("IMAGE_RESOURCE_INVALID", "Image resource is invalid")
+}
