@@ -1,4 +1,5 @@
 pub mod policy;
+mod shortcut_registration;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -10,10 +11,11 @@ use atimage::{
     ServiceSupervisorError, StandaloneService,
 };
 use policy::{
-    auxiliary, input_region_hits, policy_error, shortcut_entries, validate_control, validate_size,
-    InputRegion, ResourceSessions, ShortcutEntry,
+    auxiliary, input_region_hits, policy_error, validate_control, validate_size, InputRegion,
+    ResourceSessions, ShortcutEntry,
 };
 use serde_json::{json, Value};
+use shortcut_registration::{ShortcutRegistrar, ShortcutRegistration};
 use tauri::async_runtime::{JoinHandle, Mutex};
 use tauri::{AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
@@ -25,7 +27,7 @@ struct DesktopService {
     service: Arc<StandaloneService>,
     resources: Arc<ResourceSessions>,
     forwarder: Mutex<Option<(u64, JoinHandle<()>)>>,
-    shortcuts: StdMutex<Vec<ShortcutEntry>>,
+    shortcuts: Mutex<ShortcutRegistration>,
     payloads: StdMutex<HashMap<String, Value>>,
     input_regions: StdMutex<HashMap<String, InputRegion>>,
 }
@@ -59,7 +61,7 @@ impl DesktopService {
                     };
                     match event["type"].as_str() {
                         Some("host.shortcuts.sync") => {
-                            let _ = sync_shortcuts(&app, &event);
+                            let _ = sync_shortcuts(&app, &event).await;
                             if event["entries"] == json!([]) {
                                 resources.revoke_all();
                             }
@@ -88,7 +90,8 @@ impl DesktopService {
                     }
                 }
                 resources.revoke_all();
-                let _ = sync_shortcuts(&app, &json!({"type":"host.shortcuts.sync","entries":[]}));
+                let _ =
+                    sync_shortcuts(&app, &json!({"type":"host.shortcuts.sync","entries":[]})).await;
             }),
         ));
         Ok(())
@@ -99,56 +102,50 @@ impl DesktopService {
             forwarder.abort();
         }
         self.resources.revoke_all();
-        let _ = sync_shortcuts(app, &json!({"type":"host.shortcuts.sync","entries":[]}));
+        let _ = sync_shortcuts(app, &json!({"type":"host.shortcuts.sync","entries":[]})).await;
         self.service.disconnect().await;
     }
 }
 
-fn sync_shortcuts(app: &AppHandle, event: &Value) -> Result<()> {
-    let next = shortcut_entries(event)?;
+async fn sync_shortcuts(app: &AppHandle, event: &Value) -> Result<()> {
     let state = app.state::<DesktopService>();
-    let mut entries = state.shortcuts.lock().map_err(|_| policy_error())?;
-    if entries
-        .iter()
-        .map(|entry| (&entry.id, &entry.accelerator))
-        .eq(next.iter().map(|entry| (&entry.id, &entry.accelerator)))
-    {
-        return Ok(());
-    }
-    let old = entries.clone();
-    let register = |items: &[ShortcutEntry]| -> Result<()> {
-        for entry in items {
-            let shortcut = entry
-                .accelerator
-                .parse::<Shortcut>()
-                .map_err(|_| policy_error())?;
-            let window_id = entry.window_id.clone();
-            let payload = entry.payload.clone();
-            app.global_shortcut()
-                .on_shortcut(shortcut, move |app, _, event| {
-                    if event.state == ShortcutState::Pressed {
-                        let _ = open_auxiliary(app, &window_id, payload.clone());
-                    }
-                })
-                .map_err(|_| {
-                    ServiceSupervisorError::new(
-                        "IMAGE_SHORTCUT_REGISTRATION_FAILED",
-                        "Image shortcut registration failed",
-                    )
-                })?;
+    if event["entries"] == json!([]) {
+        if state.shortcuts.lock().await.clear(&mut AppRegistrar(app)) {
+            Ok(())
+        } else {
+            Err(ServiceSupervisorError::new(
+                "IMAGE_SHORTCUT_UNREGISTER_FAILED",
+                "Image shortcut unregistration failed",
+            ))
         }
-        Ok(())
-    };
-    app.global_shortcut()
-        .unregister_all()
-        .map_err(|_| policy_error())?;
-    if let Err(error) = register(&next) {
-        let _ = app.global_shortcut().unregister_all();
-        let _ = register(&old);
-        return Err(error);
+    } else {
+        shortcut_registration::reconcile(&state.service, &state.shortcuts, &mut AppRegistrar(app))
+            .await
     }
-    *entries = next;
-    Ok(())
+}
+
+struct AppRegistrar<'a>(&'a AppHandle);
+
+impl ShortcutRegistrar for AppRegistrar<'_> {
+    fn clear(&mut self) -> bool {
+        self.0.global_shortcut().unregister_all().is_ok()
+    }
+
+    fn register(&mut self, entry: &ShortcutEntry) -> bool {
+        let Ok(shortcut) = entry.accelerator.parse::<Shortcut>() else {
+            return false;
+        };
+        let window_id = entry.window_id.clone();
+        let payload = entry.payload.clone();
+        self.0
+            .global_shortcut()
+            .on_shortcut(shortcut, move |app, _, event| {
+                if event.state == ShortcutState::Pressed {
+                    let _ = open_auxiliary(app, &window_id, payload.clone());
+                }
+            })
+            .is_ok()
+    }
 }
 
 fn open_auxiliary(app: &AppHandle, id: &str, payload: Value) -> Result<()> {
@@ -289,7 +286,24 @@ async fn image_service_request(
     atimage::protocol::parse_request(&method, params.clone())
         .map_err(|error| ServiceSupervisorError::new(error.code, error.message))?;
     service.connect(window.app_handle().clone()).await?;
-    let result = service.service.request(method, params).await?;
+    let result = if matches!(
+        method.as_str(),
+        "image.capture.shortcut.set"
+            | "image.capture.shortcut.get"
+            | "image.recording.shortcut.set"
+            | "image.recording.shortcut.get"
+    ) {
+        shortcut_registration::shortcut_request(
+            &service.service,
+            &service.shortcuts,
+            &mut AppRegistrar(window.app_handle()),
+            &method,
+            params,
+        )
+        .await?
+    } else {
+        service.service.request(method, params).await?
+    };
     with_resource_urls(&service.service, &service.resources, window.label(), result).await
 }
 #[tauri::command]
@@ -310,6 +324,11 @@ async fn image_window_ready(
     service: State<'_, DesktopService>,
     window: WebviewWindow,
 ) -> Result<()> {
+    for event in ready_window_events(&service.service, &service.resources, window.label()).await? {
+        window
+            .emit("image://event", event)
+            .map_err(|_| policy_error())?;
+    }
     let payload = service
         .payloads
         .lock()
@@ -332,6 +351,22 @@ async fn image_window_ready(
         }
     }
     Ok(())
+}
+
+async fn ready_window_events(
+    service: &StandaloneService,
+    resources: &ResourceSessions,
+    label: &str,
+) -> Result<Vec<Value>> {
+    let mut replay = Vec::new();
+    for event in service.replay_events().await? {
+        if event["type"] == "image.recording.completed" {
+            if let Ok(event) = with_resource_urls(service, resources, label, event).await {
+                replay.push(event);
+            }
+        }
+    }
+    Ok(replay)
 }
 #[tauri::command]
 fn image_resize_window(window: WebviewWindow, width: f64, height: f64) -> Result<()> {
@@ -495,7 +530,7 @@ pub fn run() {
                 service: Arc::new(StandaloneService::new(supervisor)),
                 resources: Arc::new(ResourceSessions::new(data)),
                 forwarder: Mutex::new(None),
-                shortcuts: StdMutex::new(Vec::new()),
+                shortcuts: Mutex::new(ShortcutRegistration::default()),
                 payloads: StdMutex::new(HashMap::new()),
                 input_regions: StdMutex::new(HashMap::new()),
             });
@@ -698,5 +733,74 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(forwarded, release);
+    }
+
+    #[test]
+    fn a_ready_frontend_receives_completion_after_the_bootstrap_forwarder_consumed_it() {
+        tauri::async_runtime::block_on(async {
+            let root = tempfile::tempdir().unwrap();
+            let domain = Arc::new(atimage::ImageService::new(root.path(), "g").unwrap());
+            let session = domain
+                .request(
+                    "image.recording.file.begin",
+                    json!({"mime":"video/webm","extension":"webm"}),
+                )
+                .unwrap()["sessionId"]
+                .clone();
+            domain
+                .request(
+                    "image.recording.file.append",
+                    json!({"sessionId":session,"sequence":0,"base64":"GkXfow=="}),
+                )
+                .unwrap();
+            let completed = domain.request("image.recording.file.finish", json!({"sessionId":session,"extension":"webm","byteLength":4,"sha256":"5fd872525fa77d054b86ca7b50927b4d1f860b21ab2b166fdf6c3ed3c4b5d0bc"})).unwrap();
+            let endpoint = root.path().join("endpoint.json");
+            let server = atimage::ServiceServer::bind_with_service(
+                endpoint.clone(),
+                root.path().into(),
+                env!("CARGO_PKG_VERSION"),
+                domain,
+            )
+            .await
+            .unwrap();
+            let stop = server.stop_handle();
+            let running = tauri::async_runtime::spawn(server.run());
+            let service = StandaloneService::new(ServiceSupervisor::new(
+                endpoint,
+                root.path().into(),
+                root.path().join("unused"),
+                "test",
+                env!("CARGO_PKG_VERSION"),
+                Duration::from_secs(1),
+            ));
+            service.connect().await.unwrap();
+            let mut bootstrap = service.subscribe().await.unwrap();
+            while bootstrap.recv().await.unwrap()["type"] != "image.recording.completed" {}
+            drop(bootstrap);
+            let resources = ResourceSessions::new(root.path().into());
+            let replay = ready_window_events(&service, &resources, "main")
+                .await
+                .unwrap();
+            assert_eq!(
+                replay.len(),
+                1,
+                "frontend readiness must replay the current recording"
+            );
+            assert_eq!(replay[0]["resourceId"], completed["resourceId"]);
+            assert!(replay[0]["resourceUrl"].is_string());
+            service
+                .request(
+                    "image.recording.discard",
+                    json!({"resourceId":completed["resourceId"]}),
+                )
+                .await
+                .unwrap();
+            assert!(ready_window_events(&service, &resources, "main")
+                .await
+                .unwrap()
+                .is_empty());
+            stop.notify_one();
+            running.await.unwrap().unwrap();
+        });
     }
 }

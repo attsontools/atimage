@@ -94,7 +94,7 @@ impl SettingsStore {
     }
 }
 
-fn validate_shortcut(shortcut: &str) -> Result<(), ImageError> {
+pub(crate) fn validate_shortcut(shortcut: &str) -> Result<(), ImageError> {
     if shortcut.trim() != shortcut
         || shortcut.chars().count() > 128
         || shortcut.chars().any(char::is_control)

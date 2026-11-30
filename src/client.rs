@@ -175,6 +175,15 @@ impl ServiceClient {
         receiver
     }
 
+    pub fn replay_events(&self) -> Vec<Value> {
+        self.replay
+            .lock()
+            .expect("event cache mutex poisoned")
+            .values()
+            .cloned()
+            .collect()
+    }
+
     pub async fn request(
         &self,
         method: impl Into<String>,
@@ -200,6 +209,43 @@ impl ServiceClient {
         self.send_request(request_id.clone(), ServiceRequest::Shutdown { request_id })
             .await
             .map(|_| ())
+    }
+
+    pub async fn shortcut_state(
+        &self,
+    ) -> Result<crate::transport::ShortcutSnapshot, ServiceClientError> {
+        let request_id = Uuid::new_v4().to_string();
+        let value = self
+            .send_request(
+                request_id.clone(),
+                ServiceRequest::ShortcutState { request_id },
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|_| {
+            ServiceClientError::new("IMAGE_SHORTCUT_ACK_INVALID", "Invalid shortcut state")
+        })
+    }
+
+    pub async fn acknowledge_shortcuts(
+        &self,
+        acknowledgement: crate::transport::ShortcutAcknowledgement,
+    ) -> Result<crate::transport::ShortcutAcknowledgementResult, ServiceClientError> {
+        let request_id = Uuid::new_v4().to_string();
+        let value = self
+            .send_request(
+                request_id.clone(),
+                ServiceRequest::ShortcutAck {
+                    request_id,
+                    acknowledgement,
+                },
+            )
+            .await?;
+        serde_json::from_value(value).map_err(|_| {
+            ServiceClientError::new(
+                "IMAGE_SHORTCUT_ACK_INVALID",
+                "Invalid shortcut acknowledgement",
+            )
+        })
     }
 
     pub async fn resource(&self, id: &str) -> Result<Value, ServiceClientError> {

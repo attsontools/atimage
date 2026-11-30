@@ -67,6 +67,27 @@ impl StandaloneService {
             .map_err(Into::into)
     }
 
+    pub async fn shortcut_state(
+        &self,
+    ) -> Result<crate::transport::ShortcutSnapshot, ServiceSupervisorError> {
+        self.connected_client()
+            .await?
+            .shortcut_state()
+            .await
+            .map_err(Into::into)
+    }
+
+    pub async fn acknowledge_shortcuts(
+        &self,
+        acknowledgement: crate::transport::ShortcutAcknowledgement,
+    ) -> Result<crate::transport::ShortcutAcknowledgementResult, ServiceSupervisorError> {
+        self.connected_client()
+            .await?
+            .acknowledge_shortcuts(acknowledgement)
+            .await
+            .map_err(Into::into)
+    }
+
     pub async fn grant_selection(
         &self,
         kind: &str,
@@ -100,6 +121,10 @@ impl StandaloneService {
                     "Image service has not been connected",
                 )
             })
+    }
+
+    pub async fn replay_events(&self) -> Result<Vec<Value>, ServiceSupervisorError> {
+        Ok(self.connected_client().await?.replay_events())
     }
 
     pub async fn disconnect(&self) {

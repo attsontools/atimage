@@ -241,6 +241,41 @@ where
             }
         };
         let (request_id, operation) = match request {
+            ServiceRequest::ShortcutState { request_id } => (
+                request_id,
+                Box::new(move |service: &ImageService| {
+                    service.shortcut_state().and_then(|state| {
+                        serde_json::to_value(state).map_err(|_| {
+                            crate::ImageError::new(
+                                "IMAGE_SERVICE_FAILED",
+                                "Cannot encode shortcut state",
+                            )
+                        })
+                    })
+                })
+                    as Box<
+                        dyn FnOnce(&ImageService) -> Result<serde_json::Value, crate::ImageError>
+                            + Send,
+                    >,
+            ),
+            ServiceRequest::ShortcutAck {
+                request_id,
+                acknowledgement,
+            } => (
+                request_id,
+                Box::new(move |service: &ImageService| {
+                    service
+                        .acknowledge_shortcuts(acknowledgement)
+                        .and_then(|state| {
+                            serde_json::to_value(state).map_err(|_| {
+                                crate::ImageError::new(
+                                    "IMAGE_SERVICE_FAILED",
+                                    "Cannot encode shortcut acknowledgement",
+                                )
+                            })
+                        })
+                }) as _,
+            ),
             ServiceRequest::Shutdown { request_id } => {
                 write_reply(
                     writer,

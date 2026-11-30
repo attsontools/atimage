@@ -395,6 +395,181 @@ async fn oversized_service_responses_return_a_bounded_error_instead_of_hanging()
 }
 
 #[tokio::test]
+async fn shortcut_acknowledgements_are_revisioned_and_cannot_roll_back_a_newer_aba_setting() {
+    use atimage::transport::{ShortcutAcknowledgement, ShortcutRegistrationFailure};
+    let root = tempfile::tempdir().unwrap();
+    let endpoint = root.path().join("endpoint.json");
+    let server = ServiceServer::bind(endpoint.clone(), root.path().into(), "1")
+        .await
+        .unwrap();
+    let stop = server.stop_handle();
+    let task = tokio::spawn(server.run());
+    let client = ServiceClient::connect(&endpoint, root.path(), "ack")
+        .await
+        .unwrap();
+    let initial = client.shortcut_state().await.unwrap();
+    client
+        .request(
+            "image.capture.shortcut.set",
+            json!({"shortcut":"Alt+Shift+C"}),
+        )
+        .await
+        .unwrap();
+    let attempted = client.shortcut_state().await.unwrap();
+    client
+        .request(
+            "image.capture.shortcut.set",
+            json!({"shortcut":"Alt+Shift+D"}),
+        )
+        .await
+        .unwrap();
+    client
+        .request(
+            "image.capture.shortcut.set",
+            json!({"shortcut":"Alt+Shift+C"}),
+        )
+        .await
+        .unwrap();
+    let current = client.shortcut_state().await.unwrap();
+    assert!(current.revision > attempted.revision);
+    let result = client
+        .acknowledge_shortcuts(ShortcutAcknowledgement {
+            revision: attempted.revision,
+            desired: attempted.desired,
+            installed: Some(initial.desired),
+            error: Some(ShortcutRegistrationFailure::RegistrationFailed),
+        })
+        .await
+        .unwrap();
+    assert!(!result.applied);
+    assert_eq!(result.state, current);
+    assert_eq!(
+        client
+            .request("image.capture.shortcut.get", json!({}))
+            .await
+            .unwrap()["registrationError"],
+        serde_json::Value::Null
+    );
+    stop.notify_one();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn registration_and_rollback_failures_are_visible_in_path_free_public_shortcut_responses() {
+    use atimage::transport::{ShortcutAcknowledgement, ShortcutRegistrationFailure};
+    let root = tempfile::tempdir().unwrap();
+    let endpoint = root.path().join("endpoint.json");
+    let server = ServiceServer::bind(endpoint.clone(), root.path().into(), "1")
+        .await
+        .unwrap();
+    let stop = server.stop_handle();
+    let task = tokio::spawn(server.run());
+    let client = ServiceClient::connect(&endpoint, root.path(), "ack")
+        .await
+        .unwrap();
+    let installed = client.shortcut_state().await.unwrap().desired;
+    client
+        .request(
+            "image.capture.shortcut.set",
+            json!({"shortcut":"Alt+Shift+C"}),
+        )
+        .await
+        .unwrap();
+    let attempted = client.shortcut_state().await.unwrap();
+    client
+        .acknowledge_shortcuts(ShortcutAcknowledgement {
+            revision: attempted.revision,
+            desired: attempted.desired,
+            installed: Some(installed.clone()),
+            error: Some(ShortcutRegistrationFailure::RegistrationFailed),
+        })
+        .await
+        .unwrap();
+    let public = client
+        .request("image.capture.shortcut.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(public["shortcut"], installed.capture_shortcut);
+    assert!(public["registrationError"]
+        .as_str()
+        .unwrap()
+        .contains("registration failed"));
+    assert!(!public.to_string().contains(root.path().to_str().unwrap()));
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(root.path().join("settings.json")).unwrap()).unwrap();
+    assert_eq!(persisted["captureShortcut"], installed.capture_shortcut);
+    let restored = client.shortcut_state().await.unwrap();
+    client
+        .acknowledge_shortcuts(ShortcutAcknowledgement {
+            revision: restored.revision,
+            desired: restored.desired.clone(),
+            installed: Some(restored.desired),
+            error: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .request("image.capture.shortcut.get", json!({}))
+            .await
+            .unwrap()["registrationError"]
+            .is_string(),
+        "acknowledging the restored pair must retain the initiating failure"
+    );
+    client
+        .request(
+            "image.capture.shortcut.set",
+            json!({"shortcut":"Alt+Shift+D"}),
+        )
+        .await
+        .unwrap();
+    let attempted = client.shortcut_state().await.unwrap();
+    client
+        .acknowledge_shortcuts(ShortcutAcknowledgement {
+            revision: attempted.revision,
+            desired: attempted.desired,
+            installed: None,
+            error: Some(ShortcutRegistrationFailure::RollbackFailed),
+        })
+        .await
+        .unwrap();
+    let public = client
+        .request("image.capture.shortcut.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(public["shortcut"], "Alt+Shift+D");
+    assert!(public["registrationError"]
+        .as_str()
+        .unwrap()
+        .contains("rollback failed"));
+    assert!(public["registrationError"]
+        .as_str()
+        .unwrap()
+        .contains("unknown"));
+    assert!(!public.to_string().contains(root.path().to_str().unwrap()));
+    let retry = client.shortcut_state().await.unwrap();
+    client
+        .acknowledge_shortcuts(ShortcutAcknowledgement {
+            revision: retry.revision,
+            desired: retry.desired.clone(),
+            installed: Some(retry.desired),
+            error: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .request("image.capture.shortcut.get", json!({}))
+            .await
+            .unwrap()["registrationError"]
+            .is_null(),
+        "a successful retry must replace unknown registration health"
+    );
+    stop.notify_one();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn late_subscriber_receives_initial_shortcut_sync() {
     let temporary = tempfile::tempdir().unwrap();
     let data = temporary.path().join("service");

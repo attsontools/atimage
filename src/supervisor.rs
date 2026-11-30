@@ -4,6 +4,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
+use fs2::FileExt;
 use serde::Serialize;
 use tokio::time::{sleep, Instant};
 
@@ -160,7 +161,13 @@ impl ServiceSupervisor {
     }
 
     pub async fn connect(&mut self) -> Result<ServiceClient, ServiceSupervisorError> {
-        if self.endpoint_path.exists() {
+        let deadline = Instant::now() + self.startup_timeout;
+        while self.endpoint_path.exists() {
+            let failed_endpoint = match read_endpoint(&self.endpoint_path) {
+                Ok(endpoint) => endpoint,
+                Err(_) if !self.endpoint_path.exists() => continue,
+                Err(error) => return Err(ServiceSupervisorError::new(error.code, error.message)),
+            };
             match self.connect_client().await {
                 Ok(client) => {
                     if self.ensure_endpoint_version().is_ok() {
@@ -179,9 +186,22 @@ impl ServiceSupervisor {
                     }
                 }
                 Err(error) if is_stale_endpoint_error(&error.code) => {
-                    remove_stale_endpoint(&self.endpoint_path, &self.data_directory)?;
+                    remove_stale_endpoint(
+                        &self.endpoint_path,
+                        &self.data_directory,
+                        &failed_endpoint,
+                    )?;
                 }
                 Err(error) => return Err(error),
+            }
+            if Instant::now() >= deadline {
+                return Err(ServiceSupervisorError::new(
+                    "IMAGE_SERVICE_START_TIMEOUT",
+                    "Image service recovery timed out",
+                ));
+            }
+            if self.endpoint_path.exists() {
+                sleep(READINESS_POLL_INTERVAL).await;
             }
         }
         let spec = ServiceLaunchSpec {
@@ -271,14 +291,112 @@ fn is_stale_endpoint_error(code: &str) -> bool {
     code == "IMAGE_SERVICE_NOT_RUNNING"
 }
 
-fn remove_stale_endpoint(path: &Path, data_directory: &Path) -> Result<(), ServiceSupervisorError> {
-    read_endpoint(path).map_err(|error| ServiceSupervisorError::new(error.code, error.message))?;
+fn remove_stale_endpoint(
+    path: &Path,
+    data_directory: &Path,
+    failed: &crate::Endpoint,
+) -> Result<(), ServiceSupervisorError> {
+    let lease_error = || {
+        ServiceSupervisorError::new(
+            "IMAGE_SERVICE_LEASE_FAILED",
+            "Cannot coordinate Image service recovery",
+        )
+    };
+    let lease = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(data_directory.join("service.lock"))
+        .map_err(|_| lease_error())?;
+    match lease.try_lock_exclusive() {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+        Err(_) => return Err(lease_error()),
+    }
+    let current = match read_endpoint(path) {
+        Ok(endpoint) => endpoint,
+        Err(_) if !path.exists() => return Ok(()),
+        Err(error) => return Err(ServiceSupervisorError::new(error.code, error.message)),
+    };
+    if current != *failed {
+        return Ok(());
+    }
     std::fs::remove_file(path).map_err(|_| {
         ServiceSupervisorError::new(
             "IMAGE_SERVICE_ENDPOINT_WRITE_FAILED",
             "Cannot remove stale Image service endpoint",
         )
     })?;
-    let _ = data_directory;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{write_endpoint, Endpoint, ServiceServer};
+
+    #[tokio::test]
+    async fn stale_recovery_cannot_delete_a_replacement_published_after_connection_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let endpoint_path = root.path().join("endpoint.json");
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        write_endpoint(
+            &endpoint_path,
+            &Endpoint {
+                port,
+                token: "failed-owner".into(),
+                service_version: "old".into(),
+            },
+        )
+        .unwrap();
+        let failed = read_endpoint(&endpoint_path).unwrap();
+        assert_eq!(
+            ServiceClient::connect(&endpoint_path, root.path(), "recovering")
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "IMAGE_SERVICE_NOT_RUNNING"
+        );
+        let replacement = ServiceServer::bind(
+            endpoint_path.clone(),
+            root.path().into(),
+            env!("CARGO_PKG_VERSION"),
+        )
+        .await
+        .unwrap();
+        let published = read_endpoint(&endpoint_path).unwrap();
+        remove_stale_endpoint(&endpoint_path, root.path(), &failed).unwrap();
+        assert_eq!(
+            read_endpoint(&endpoint_path).unwrap(),
+            published,
+            "recovery resumed after the new owner published its endpoint"
+        );
+        drop(replacement);
+    }
+
+    #[test]
+    fn stale_recovery_revalidates_the_failed_identity_even_without_a_live_lease() {
+        let root = tempfile::tempdir().unwrap();
+        let endpoint_path = root.path().join("endpoint.json");
+        let failed = Endpoint {
+            port: 1,
+            token: "failed-owner".into(),
+            service_version: "old".into(),
+        };
+        write_endpoint(&endpoint_path, &failed).unwrap();
+        let replacement = Endpoint {
+            port: 2,
+            token: "replacement".into(),
+            service_version: "new".into(),
+        };
+        write_endpoint(&endpoint_path, &replacement).unwrap();
+        remove_stale_endpoint(&endpoint_path, root.path(), &failed).unwrap();
+        assert_eq!(read_endpoint(&endpoint_path).unwrap(), replacement);
+    }
 }

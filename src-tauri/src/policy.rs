@@ -141,7 +141,7 @@ pub fn shortcut_entries(event: &Value) -> Result<Vec<ShortcutEntry>> {
     Ok(sync.entries)
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct PrivateResource {
     resource_id: String,
@@ -165,6 +165,7 @@ struct ResourceState {
 pub struct ResourceSessions {
     root: PathBuf,
     state: Mutex<ResourceState>,
+    clock: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
 pub struct ResourceBody {
@@ -177,9 +178,14 @@ pub struct ResourceBody {
 
 impl ResourceSessions {
     pub fn new(root: PathBuf) -> Self {
+        Self::with_clock(root, std::sync::Arc::new(now_ms))
+    }
+
+    pub fn with_clock(root: PathBuf, clock: std::sync::Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         Self {
             root,
             state: Mutex::new(ResourceState::default()),
+            clock,
         }
     }
 
@@ -191,7 +197,7 @@ impl ResourceSessions {
         }
         if descriptor.resource_id.is_empty()
             || descriptor.generation.is_empty()
-            || descriptor.expires_at_ms < now_ms()
+            || descriptor.expires_at_ms < (self.clock)()
             || !matches!(
                 descriptor.mime.as_str(),
                 "image/png" | "image/jpeg" | "image/webp" | "video/webm" | "video/mp4"
@@ -214,6 +220,17 @@ impl ResourceSessions {
             state.entries.clear();
             state.generation = Some(descriptor.generation.clone());
         }
+        let now = (self.clock)();
+        state
+            .entries
+            .retain(|_, entry| entry.descriptor.expires_at_ms >= now);
+        if let Some((token, _)) = state
+            .entries
+            .iter()
+            .find(|(_, entry)| entry.window == window && entry.descriptor == descriptor)
+        {
+            return Ok(resource_url(token));
+        }
         if state.entries.len() >= 1024 {
             return Err(policy_error());
         }
@@ -225,11 +242,7 @@ impl ResourceSessions {
                 descriptor,
             },
         );
-        Ok(if cfg!(windows) {
-            format!("http://image-resource.localhost/{token}")
-        } else {
-            format!("image-resource://localhost/{token}")
-        })
+        Ok(resource_url(&token))
     }
 
     pub fn read(&self, window: &str, token: &str, range: Option<&str>) -> Result<ResourceBody> {
@@ -243,9 +256,13 @@ impl ResourceSessions {
         range: Option<&str>,
         head: bool,
     ) -> Result<ResourceBody> {
-        let state = self.state.lock().map_err(|_| policy_error())?;
+        let mut state = self.state.lock().map_err(|_| policy_error())?;
+        let now = (self.clock)();
+        state
+            .entries
+            .retain(|_, entry| entry.descriptor.expires_at_ms >= now);
         let entry = state.entries.get(token).ok_or_else(policy_error)?;
-        if entry.window != window || entry.descriptor.expires_at_ms < now_ms() {
+        if entry.window != window || entry.descriptor.expires_at_ms < (self.clock)() {
             return Err(policy_error());
         }
         let descriptor = entry.descriptor.clone();
@@ -326,6 +343,14 @@ impl ResourceSessions {
             state.entries.clear();
             state.generation = None;
         }
+    }
+}
+
+fn resource_url(token: &str) -> String {
+    if cfg!(windows) {
+        format!("http://image-resource.localhost/{token}")
+    } else {
+        format!("image-resource://localhost/{token}")
     }
 }
 

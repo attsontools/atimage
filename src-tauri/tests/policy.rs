@@ -141,3 +141,46 @@ fn resource_cors_allows_only_the_standalone_application_origins() {
     assert_eq!(resource_origin("https://untrusted.test"), None);
     assert_eq!(resource_origin("null"), None);
 }
+
+#[test]
+fn repeated_attachments_reuse_the_same_live_window_resource_token() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("preview.png");
+    std::fs::write(&path, b"image").unwrap();
+    let sessions = ResourceSessions::new(root.path().into());
+    let descriptor = json!({"resourceId":"same","path":path,"mime":"image/png","byteLength":5,"generation":"g","expiresAtMs":u64::MAX});
+    let first = sessions.register("main", &descriptor).unwrap();
+    for _ in 0..1100 {
+        assert_eq!(sessions.register("main", &descriptor).unwrap(), first);
+    }
+    assert_ne!(sessions.register("pin-other", &descriptor).unwrap(), first);
+}
+
+#[test]
+fn expired_resource_tokens_release_capacity_in_a_long_lived_window() {
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    };
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("preview.png");
+    std::fs::write(&path, b"image").unwrap();
+    let time = Arc::new(AtomicU64::new(100));
+    let clock = time.clone();
+    let sessions = ResourceSessions::with_clock(
+        root.path().into(),
+        Arc::new(move || clock.load(Ordering::SeqCst)),
+    );
+    let mut descriptor = json!({"resourceId":"first","path":path,"mime":"image/png","byteLength":5,"generation":"g","expiresAtMs":150});
+    for index in 0..1024 {
+        descriptor["resourceId"] = json!(format!("old-{index}"));
+        sessions.register("main", &descriptor).unwrap();
+    }
+    time.store(151, Ordering::SeqCst);
+    descriptor["resourceId"] = json!("new");
+    descriptor["expiresAtMs"] = json!(200);
+    assert!(
+        sessions.register("main", &descriptor).is_ok(),
+        "expired tokens must not permanently consume capacity"
+    );
+}

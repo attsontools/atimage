@@ -8,6 +8,52 @@ pub const HOST_API: &str = "2.0.0";
 pub const DATA_API: &str = "1.0.0";
 pub const SERVICE_API: &str = "1.0.0";
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ShortcutRegistrationFailure {
+    RegistrationFailed,
+    RollbackFailed,
+    UnregisterFailed,
+}
+
+impl ShortcutRegistrationFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::RegistrationFailed => "Image shortcut registration failed",
+            Self::RollbackFailed => {
+                "Image shortcut rollback failed; installed shortcuts are unknown"
+            }
+            Self::UnregisterFailed => {
+                "Image shortcut unregistration failed; installed shortcuts are unknown"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShortcutSnapshot {
+    pub revision: u64,
+    pub desired: crate::settings::ImageSettings,
+    pub registration_error: Option<ShortcutRegistrationFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShortcutAcknowledgement {
+    pub revision: u64,
+    pub desired: crate::settings::ImageSettings,
+    pub installed: Option<crate::settings::ImageSettings>,
+    pub error: Option<ShortcutRegistrationFailure>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ShortcutAcknowledgementResult {
+    pub applied: bool,
+    pub state: ShortcutSnapshot,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HandshakeRequest {
@@ -95,6 +141,17 @@ pub enum ServiceReply {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", tag = "kind", deny_unknown_fields)]
 pub enum ServiceRequest {
+    #[serde(rename = "shortcutState")]
+    ShortcutState {
+        #[serde(rename = "requestId")]
+        request_id: String,
+    },
+    #[serde(rename = "shortcutAck")]
+    ShortcutAck {
+        #[serde(rename = "requestId")]
+        request_id: String,
+        acknowledgement: ShortcutAcknowledgement,
+    },
     #[serde(rename = "shutdown")]
     Shutdown {
         #[serde(rename = "requestId")]

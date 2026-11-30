@@ -19,13 +19,17 @@ use crate::recording::native::NativeRecordingBackend;
 use crate::recording::native::UnavailableNativeBackend;
 use crate::resources::ResourceRegistry;
 use crate::selections::{SelectionResolver, UnavailableSelections};
-use crate::settings::SettingsStore;
+use crate::settings::{ImageSettings, SettingsStore};
 use crate::shortcuts::{self, ShortcutEnvironment};
+use crate::transport::{
+    ShortcutAcknowledgement, ShortcutAcknowledgementResult, ShortcutRegistrationFailure,
+    ShortcutSnapshot,
+};
 use crate::ImageError;
 
 pub struct ImageService {
     lifecycle: RwLock<bool>,
-    settings: Mutex<SettingsStore>,
+    settings: Mutex<ServiceSettings>,
     resources: Arc<ResourceRegistry>,
     blobs: BlobStore,
     processor: ImageProcessor,
@@ -36,6 +40,53 @@ pub struct ImageService {
     recording_gate: Mutex<bool>,
     recording_chunks: RecordingChunkStore,
     recording: RecordingEngine,
+}
+
+struct ServiceSettings {
+    store: SettingsStore,
+    revision: u64,
+    registration_error: Option<ShortcutRegistrationFailure>,
+    failed_revision: Option<u64>,
+}
+
+impl ServiceSettings {
+    fn get(&self) -> ImageSettings {
+        self.store.get()
+    }
+    fn replace(&mut self, next: ImageSettings) -> Result<(), ImageError> {
+        self.store.replace(next)?;
+        self.revision += 1;
+        self.registration_error = None;
+        self.failed_revision = None;
+        Ok(())
+    }
+    fn snapshot(&self) -> ShortcutSnapshot {
+        ShortcutSnapshot {
+            revision: self.revision,
+            desired: self.get(),
+            registration_error: self.registration_error,
+        }
+    }
+    fn response(&self, capture: bool, environment: &ShortcutEnvironment) -> Value {
+        let pair = self.get();
+        let mut response = if capture {
+            shortcuts::response(
+                pair.capture_shortcut,
+                "CommandOrControl+Shift+A",
+                environment,
+            )
+        } else {
+            shortcuts::response(
+                pair.recording_shortcut,
+                "CommandOrControl+Shift+R",
+                environment,
+            )
+        };
+        response["registrationError"] = json!(self
+            .registration_error
+            .map(ShortcutRegistrationFailure::message));
+        response
+    }
 }
 
 impl ImageService {
@@ -200,7 +251,12 @@ impl ImageService {
         shortcuts::validate_pair(&settings.get())?;
         Ok(Self {
             lifecycle: RwLock::new(false),
-            settings: Mutex::new(settings),
+            settings: Mutex::new(ServiceSettings {
+                store: settings,
+                revision: 0,
+                registration_error: None,
+                failed_revision: None,
+            }),
             resources,
             blobs,
             processor,
@@ -253,14 +309,11 @@ impl ImageService {
                 self.blobs.cancel(&params.session_id)?;
                 Value::Null
             }
-            ImageRequest::CaptureShortcutGet(_) => {
-                let settings = self.settings.lock().map_err(|_| service_error())?.get();
-                shortcuts::response(
-                    settings.capture_shortcut,
-                    "CommandOrControl+Shift+A",
-                    &self.shortcut_environment,
-                )
-            }
+            ImageRequest::CaptureShortcutGet(_) => self
+                .settings
+                .lock()
+                .map_err(|_| service_error())?
+                .response(true, &self.shortcut_environment),
             ImageRequest::CaptureShortcutSet(params) => {
                 let mut settings = self.settings.lock().map_err(|_| service_error())?;
                 let mut next = settings.get();
@@ -268,20 +321,13 @@ impl ImageService {
                 shortcuts::validate_pair(&next)?;
                 settings.replace(next.clone())?;
                 self.events.emit(shortcuts::sync_event(&next))?;
-                shortcuts::response(
-                    next.capture_shortcut,
-                    "CommandOrControl+Shift+A",
-                    &self.shortcut_environment,
-                )
+                settings.response(true, &self.shortcut_environment)
             }
-            ImageRequest::RecordingShortcutGet(_) => {
-                let settings = self.settings.lock().map_err(|_| service_error())?.get();
-                shortcuts::response(
-                    settings.recording_shortcut,
-                    "CommandOrControl+Shift+R",
-                    &self.shortcut_environment,
-                )
-            }
+            ImageRequest::RecordingShortcutGet(_) => self
+                .settings
+                .lock()
+                .map_err(|_| service_error())?
+                .response(false, &self.shortcut_environment),
             ImageRequest::RecordingShortcutSet(params) => {
                 let mut settings = self.settings.lock().map_err(|_| service_error())?;
                 let mut next = settings.get();
@@ -289,11 +335,7 @@ impl ImageService {
                 shortcuts::validate_pair(&next)?;
                 settings.replace(next.clone())?;
                 self.events.emit(shortcuts::sync_event(&next))?;
-                shortcuts::response(
-                    next.recording_shortcut,
-                    "CommandOrControl+Shift+R",
-                    &self.shortcut_environment,
-                )
+                settings.response(false, &self.shortcut_environment)
             }
             ImageRequest::Compress(params) => to_value(self.processor.compress(params)?)?,
             ImageRequest::Convert(params) => to_value(self.processor.convert(params)?)?,
@@ -383,6 +425,62 @@ impl ImageService {
         Ok(response)
     }
 
+    pub fn shortcut_state(&self) -> Result<ShortcutSnapshot, ImageError> {
+        Ok(self
+            .settings
+            .lock()
+            .map_err(|_| service_error())?
+            .snapshot())
+    }
+
+    pub fn acknowledge_shortcuts(
+        &self,
+        acknowledgement: ShortcutAcknowledgement,
+    ) -> Result<ShortcutAcknowledgementResult, ImageError> {
+        let mut settings = self.settings.lock().map_err(|_| service_error())?;
+        if acknowledgement.revision != settings.revision
+            || acknowledgement.desired != settings.get()
+        {
+            return Ok(ShortcutAcknowledgementResult {
+                applied: false,
+                state: settings.snapshot(),
+            });
+        }
+        let valid = match acknowledgement.error {
+            None => acknowledgement.installed.as_ref() == Some(&acknowledgement.desired),
+            Some(ShortcutRegistrationFailure::RegistrationFailed) => true,
+            Some(_) => acknowledgement.installed.is_none(),
+        };
+        if !valid {
+            return Err(ImageError::new(
+                "IMAGE_SHORTCUT_ACK_INVALID",
+                "Invalid shortcut acknowledgement",
+            ));
+        }
+        if let Some(error) = acknowledgement.error {
+            settings.failed_revision = Some(acknowledgement.revision);
+            if let Some(installed) = acknowledgement.installed {
+                crate::settings::validate_shortcut(&installed.capture_shortcut)?;
+                crate::settings::validate_shortcut(&installed.recording_shortcut)?;
+                shortcuts::validate_pair(&installed)?;
+                if installed != settings.get() {
+                    settings.store.replace(installed.clone())?;
+                    settings.revision += 1;
+                    settings.registration_error = Some(error);
+                    self.events.emit(shortcuts::sync_event(&installed))?;
+                }
+            }
+            settings.registration_error = Some(error);
+        } else if settings.failed_revision == Some(settings.revision) {
+            settings.registration_error = None;
+            settings.failed_revision = None;
+        }
+        Ok(ShortcutAcknowledgementResult {
+            applied: true,
+            state: settings.snapshot(),
+        })
+    }
+
     pub fn grant_selection(
         &self,
         kind: &str,
@@ -428,9 +526,18 @@ impl ImageService {
     }
 
     pub fn emit_handshake_events(&self) -> Result<(), ImageError> {
-        let settings = self.settings.lock().map_err(|_| service_error())?.get();
-        self.events.emit(shortcuts::sync_event(&settings))?;
+        self.publish_shortcut_snapshot(|settings| {
+            self.events.emit(shortcuts::sync_event(settings))
+        })?;
         self.recording.replay_completed()
+    }
+
+    fn publish_shortcut_snapshot(
+        &self,
+        publish: impl FnOnce(&crate::settings::ImageSettings) -> Result<(), ImageError>,
+    ) -> Result<(), ImageError> {
+        let settings = self.settings.lock().map_err(|_| service_error())?;
+        publish(&settings.get())
     }
 
     pub fn shutdown_recording(&self) -> Result<(), ImageError> {
@@ -493,4 +600,54 @@ fn default_recording_backend() -> Arc<dyn NativeRecordingBackend> {
 #[cfg(not(target_os = "linux"))]
 fn default_recording_backend() -> Arc<dyn NativeRecordingBackend> {
     Arc::new(UnavailableNativeBackend)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshake_snapshot_cannot_publish_older_shortcuts_after_a_new_setting() {
+        let root = tempfile::tempdir().unwrap();
+        let service = Arc::new(ImageService::new(root.path(), "g").unwrap());
+        let (captured_tx, captured_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let snapshot_service = service.clone();
+        let snapshot = std::thread::spawn(move || {
+            snapshot_service
+                .publish_shortcut_snapshot(|settings| {
+                    captured_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    snapshot_service
+                        .events
+                        .emit(shortcuts::sync_event(settings))
+                })
+                .unwrap()
+        });
+        captured_rx.recv().unwrap();
+        let can_update = service.settings.try_lock().is_ok();
+        if can_update {
+            service
+                .request(
+                    "image.capture.shortcut.set",
+                    json!({"shortcut":"Alt+Shift+C"}),
+                )
+                .unwrap();
+        }
+        release_tx.send(()).unwrap();
+        snapshot.join().unwrap();
+        if !can_update {
+            service
+                .request(
+                    "image.capture.shortcut.set",
+                    json!({"shortcut":"Alt+Shift+C"}),
+                )
+                .unwrap();
+        }
+        let events = service.take_events().unwrap();
+        assert_eq!(
+            events.last().unwrap()["entries"][0]["accelerator"],
+            "Alt+Shift+C"
+        );
+    }
 }
