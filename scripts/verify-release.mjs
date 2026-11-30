@@ -1,6 +1,6 @@
 import { requireSemver } from './version.mjs';
 import { createPublicKey } from 'node:crypto';
-import { readFile, readdir, stat } from 'node:fs/promises';
+import { copyFile, lstat, mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -119,7 +119,51 @@ export function verificationIdentity(env, { testSigning = false } = {}) {
 }
 
 
-async function verifyProjectVersions(root, tagName) {
+export async function syncProjectVersions(root, tagName) {
+  const version = versionFromTag(tagName);
+  const updates = [];
+  for (const file of ['package.json', 'src-tauri/tauri.conf.json']) {
+    const value = JSON.parse(await readFile(path.join(root, file), 'utf8'));
+    value.version = version;
+    updates.push([file, `${JSON.stringify(value, null, 2)}\n`]);
+  }
+  for (const file of ['Cargo.toml', 'src-tauri/Cargo.toml']) {
+    const text = await readFile(path.join(root, file), 'utf8');
+    const section = cargoPackageSection(text);
+    if (!/^version\s*=\s*"[^"]+"/m.test(section)) throw new Error(`Unable to read Cargo package version from ${file}`);
+    updates.push([file, text.replace(section, section.replace(/^(version\s*=\s*)"[^"]+"/m, `$1"${version}"`))]);
+  }
+  for (const file of ['Cargo.lock', 'src-tauri/Cargo.lock']) {
+    const text = await readFile(path.join(root, file), 'utf8');
+    updates.push([file, text.replace(/(\[\[package\]\]\r?\nname = "(?:atimage|atimage-desktop)"\r?\nversion = )"[^"]+"/g, `$1"${version}"`)]);
+  }
+  for (const [file, content] of updates) await writeFile(path.join(root, file), content);
+  return verifyProjectVersions(root, tagName);
+}
+
+export async function stageReleaseAssets({ root, directory, version, targetTriple }) {
+  requireSemver(version);
+  const tuple = TARGETS.find(([triple]) => triple === targetTriple);
+  if (!tuple) throw new Error(`Unsupported release target: ${targetTriple}`);
+  const [, os, arch, extension] = tuple;
+  const bundle = extension === 'exe' ? 'nsis' : extension;
+  const sourceDirectory = path.join(root, 'src-tauri/target', targetTriple, 'release/bundle', bundle);
+  const installers = (await readdir(sourceDirectory, { withFileTypes: true })).filter(entry => entry.name.endsWith(`.${extension}`));
+  if (installers.length !== 1) throw new Error(`Expected exactly one ${targetTriple} installer`);
+  const installerName = `AT.Image_${version}_${os}_${arch}.${extension}`;
+  const packageName = pluginPackageFileName(version, resolveReleaseTarget(targetTriple));
+  const sources = [[path.join(sourceDirectory, installers[0].name), installerName], [path.join(root, 'artifacts', packageName), packageName]];
+  for (const [file] of sources) {
+    const info = await lstat(file);
+    if (!info.isFile() || info.size < 1) throw new Error('Release assets must be nonempty regular files');
+  }
+  await mkdir(directory, { recursive: true });
+  if ((await readdir(directory)).some(file => ![installerName, packageName].includes(file))) throw new Error('Stage directory contains unexpected release assets');
+  for (const [source, name] of sources) await copyFile(source, path.join(directory, name));
+  return sources.map(([, name]) => name).sort();
+}
+
+export async function verifyProjectVersions(root, tagName) {
   const packageJson = JSON.parse(await readFile(path.join(root, 'package.json'), 'utf8'));
   const tauriConfig = JSON.parse(
     await readFile(path.join(root, 'src-tauri', 'tauri.conf.json'), 'utf8')
@@ -135,9 +179,13 @@ async function verifyProjectVersions(root, tagName) {
 
 async function readCargoVersion(filePath) {
   const cargoToml = await readFile(filePath, 'utf8');
-  const version = /^\[package\][\s\S]*?^version\s*=\s*"([^"]+)"/m.exec(cargoToml)?.[1];
+  const version = /^version\s*=\s*"([^"]+)"/m.exec(cargoPackageSection(cargoToml))?.[1];
   if (!version) throw new Error(`Unable to read Cargo package version from ${filePath}`);
   return version;
+}
+
+function cargoPackageSection(text) {
+  return /^\[package\][^\S\r\n]*\r?\n([\s\S]*?)(?=^\[|$(?![\s\S]))/m.exec(text)?.[1] || '';
 }
 
 function versionFromTag(tagName) {
@@ -152,6 +200,14 @@ function versionFromTag(tagName) {
 async function main([command, ...args]) {
   const options = { testSigning: args.includes('--test-signing') };
   args = args.filter(argument => argument !== '--test-signing');
+  if (command === 'sync' && args.length === 1) {
+    console.log(`Release versions synced to ${await syncProjectVersions(path.resolve(import.meta.dirname, '..'), args[0])}`);
+    return;
+  }
+  if (command === 'stage' && args.length === 3) {
+    console.log((await stageReleaseAssets({ root: path.resolve(import.meta.dirname, '..'), directory: args[0], version: args[1], targetTriple: args[2] })).join('\n'));
+    return;
+  }
   if (command === 'versions' && args.length === 1) {
     const root = path.resolve(import.meta.dirname, '..');
     console.log(`Release versions match ${await verifyProjectVersions(root, args[0])}`);
@@ -167,7 +223,7 @@ async function main([command, ...args]) {
     console.log(`Release asset set matches ${args[1]}`);
     return;
   }
-  throw new Error('Usage: verify-release.mjs versions <tag> | package <atpkg> <version> | assets <directory> <version>');
+  throw new Error('Usage: verify-release.mjs sync <tag> | versions <tag> | stage <directory> <version> <target> | package <atpkg> <version> | assets <directory> <version>');
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
