@@ -99,7 +99,9 @@ impl ImageService {
             root,
             generation,
             Arc::new(crate::selections::DialogSelections::default()),
-            None,
+            crate::imaging::packaged_runtime::for_current_executable().map(|runtime| {
+                OcrEngine::new(runtime, Arc::new(crate::imaging::ocr::SystemOcrRunner))
+            }),
             Some((
                 Arc::new(crate::imaging::capture::SystemCaptureBackend::new(root)?),
                 Arc::new(crate::imaging::clipboard::SystemClipboardWriter),

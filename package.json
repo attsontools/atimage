@@ -8,7 +8,12 @@
     "dev": "vite --host 127.0.0.1 --port 1432",
     "build": "tsc --noEmit && vite build",
     "build:plugin": "tsc --noEmit && vite build --mode plugin --outDir dist-plugin",
-    "test": "vitest run"
+    "test": "vitest run",
+    "build:runtime": "node scripts/prepare-runtime.mjs",
+    "stage:service": "node scripts/stage-service.mjs",
+    "package:plugin": "node scripts/package-plugin.mjs",
+    "verify:release": "node scripts/verify-release.mjs",
+    "tauri:build": "node scripts/tauri-build.mjs"
   },
   "dependencies": {
     "@attson/plugin-sdk": "file:../attool-plugin-sdk/.worktrees/image-platform-permissions",
@@ -18,6 +23,7 @@
     "vue": "3.5.33"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "2.12.2",
     "@types/node": "^22.0.0",
     "@vitejs/plugin-vue": "6.0.6",
     "typescript": "6.0.3",

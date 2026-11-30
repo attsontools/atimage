@@ -4,6 +4,7 @@ pub mod compress;
 pub mod convert;
 pub mod exif;
 pub mod ocr;
+pub mod packaged_runtime;
 pub mod windows;
 
 use std::fs;

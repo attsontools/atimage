@@ -8,3 +8,6 @@ artifacts/
 *.atpkg
 src-tauri/binaries/*
 !src-tauri/binaries/.gitkeep
+runtimes/
+.runtime-build/
+.superpowers/
