@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue';
 import { NAlert, NButton, NInput, NInputGroup, NSelect, NSlider } from 'naive-ui';
 import { host } from '@runtime-host';
+import { takeGrant } from '../../frontend/uiLifecycle';
 import type { PickedDirectory, PickedImageFile } from '../../frontend/host';
 import Panel from '../ui/Panel.vue';
 
@@ -84,10 +85,13 @@ async function startConvert() {
   }
 
   submitting.value = true;
+  const inputs = inputFiles.value;
+  inputFiles.value = [];
+  const output = takeGrant(outputDirectory)!;
   try {
     const response = await host.request<ConvertResponse>('image.convert', {
-      inputTokens: inputFiles.value.map((file) => file.token),
-      outputToken: outputDirectory.value.token,
+      inputTokens: inputs.map((file) => file.token),
+      outputToken: output.token,
       targetFormat: targetFormat.value,
       quality: quality.value
     });

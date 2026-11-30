@@ -3,6 +3,8 @@ import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { darkTheme, NConfigProvider, NMessageProvider, NResult } from 'naive-ui';
 
 import { host } from '@runtime-host';
+import { createCompletionInbox } from './frontend/uiLifecycle';
+import { publishRecordingResult, requestCaptureMode, requestImageTab, releaseImageResource } from './components/image/appState';
 import CaptureOverlay from './components/image/CaptureOverlay.vue';
 import CapturePinWindow from './components/image/CapturePinWindow.vue';
 import ImageTool from './components/image/ImageTool.vue';
@@ -17,6 +19,9 @@ const theme = ref(document.documentElement.dataset.theme === 'light' ? 'light' :
 const naiveTheme = computed(() => theme.value === 'dark' ? darkTheme : null);
 const themeOverrides = computed(() => theme.value === 'dark' ? darkOverrides : lightOverrides);
 let themeObserver: MutationObserver | undefined;
+let removeEvents: (() => void) | undefined;
+const completions = createCompletionInbox();
+let completedResourceId = '';
 
 onMounted(async () => {
   themeObserver = new MutationObserver(() => {
@@ -28,6 +33,22 @@ onMounted(async () => {
   });
   try {
     await host.ready();
+    removeEvents = host.onEvent((event) => {
+      if (event.type === 'image.resource.release' && typeof event.resourceId === 'string') {
+        completions.release(event.resourceId);
+        releaseImageResource(event.resourceId);
+      }
+      if (entry !== 'main') return;
+      const result = completions.accept(event);
+      if (result) {
+        publishRecordingResult(result);
+        if (completedResourceId !== result.resourceId) {
+          completedResourceId = result.resourceId;
+          requestImageTab('capture');
+          requestCaptureMode('recording');
+        }
+      }
+    });
     theme.value = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
     ready.value = true;
   } catch {
@@ -37,6 +58,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   themeObserver?.disconnect();
+  removeEvents?.();
   void host.dispose();
 });
 </script>

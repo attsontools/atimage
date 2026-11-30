@@ -37,8 +37,14 @@ export function requestCaptureMode(mode: CaptureMode, toggle = false) {
   requestedCaptureMode.value = { mode, toggle };
 }
 
-export function publishRecordingResult(result: RecordingResult) {
+export function publishRecordingResult(result: RecordingResult, onlyIfEmpty = false) {
+  if (onlyIfEmpty && pendingRecordingResult.value) return;
   pendingRecordingResult.value = result;
+}
+
+export function releaseImageResource(resourceId: string) {
+  if (pendingRecordingResult.value?.resourceId === resourceId) pendingRecordingResult.value = null;
+  if (pendingAnnotate.value?.resourceId === resourceId) pendingAnnotate.value = null;
 }
 
 export function usePendingAnnotateImage() {

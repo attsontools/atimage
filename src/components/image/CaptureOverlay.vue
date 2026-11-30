@@ -3,6 +3,8 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue';
 import { host } from '@runtime-host';
 import { useMessage } from 'naive-ui';
 import { uploadBlob as uploadImageBlob } from '../../frontend/blobUpload';
+import { createRecordingUpload } from '../../frontend/recordingUpload';
+import { createResourceSlot, prepareCaptureEntry } from '../../frontend/uiLifecycle';
 import {
   expandCaptureInputRegion,
   mapSelectionToSource,
@@ -37,7 +39,6 @@ interface WindowRect {
 }
 
 interface InitPayload {
-  requestId: string;
   resourceId: string;
   resourceUrl: string;
   screenWidth: number;
@@ -62,30 +63,24 @@ interface RecordingOptions {
 
 interface NativeRecordingCapabilities {
   supported: boolean;
-  audioSupported: boolean;
+  systemAudioSupported: boolean;
+  microphoneSupported: boolean;
   windowSupported: boolean;
 }
 
 interface NativeRecordingPrepared {
   sessionId: string;
   sourceLabel: string;
-  previewUrl: string;
+  preview: { resourceId: string; resourceUrl: string };
   sourceWidth: number;
   sourceHeight: number;
-}
-
-interface RecordingSession {
-  sessionId: string;
 }
 
 interface RecordingSaved {
   resourceId: string;
   resourceUrl: string;
-  name: string;
-  size: number;
-  sourceLabel: string;
-  elapsedMs: number;
-  extension: 'webm' | 'mp4';
+  mime: string;
+  byteLength: number;
 }
 
 type Tool = 'cursor' | 'rect' | 'ellipse' | 'line' | 'arrow' | 'pencil' | 'text' | 'number' | 'mosaic';
@@ -119,6 +114,7 @@ interface Rect {
 }
 
 const bgSrc = ref('');
+const backgroundHidden = ref(true);
 const screenshotBgSrc = ref('');
 const viewportW = ref(1);
 const viewportH = ref(1);
@@ -128,6 +124,7 @@ const coversSystemUi = ref(false);
 const scale = ref(1);
 const message = useMessage();
 const ocrState = ref(initialCaptureOcrState());
+const ocrAvailable = ref(false);
 
 const props = withDefaults(defineProps<{
   initialMode?: CaptureMode;
@@ -138,7 +135,8 @@ const props = withDefaults(defineProps<{
 function updateViewportMetrics() {
   viewportW.value = Math.max(1, window.innerWidth);
   viewportH.value = Math.max(1, window.innerHeight);
-  const localAvailableBottom = window.screen.availTop + window.screen.availHeight - window.screenY;
+  const availableTop = (window.screen as Screen & { availTop?: number }).availTop ?? 0;
+  const localAvailableBottom = availableTop + window.screen.availHeight - window.screenY;
   const browserUsableHeight = !coversSystemUi.value && localAvailableBottom > 0
     ? Math.min(viewportH.value, localAvailableBottom)
     : viewportH.value;
@@ -280,7 +278,8 @@ const recordingOptions = ref<RecordingOptions>({
 });
 const nativeCapabilities = ref<NativeRecordingCapabilities>({
   supported: false,
-  audioSupported: true,
+  systemAudioSupported: true,
+  microphoneSupported: true,
   windowSupported: false
 });
 const nativeCapabilitiesLoaded = ref(false);
@@ -302,9 +301,7 @@ let cropCanvas: HTMLCanvasElement | null = null;
 let cropFrame = 0;
 let recorder: MediaRecorder | null = null;
 let recordingProfile: RecordingProfile | null = null;
-let fileSessionId = '';
-let fileChunkSequence = 0;
-let writeQueue: Promise<void> = Promise.resolve();
+let fileUpload: ReturnType<typeof createRecordingUpload> | null = null;
 let writeError: unknown = null;
 let discardWebRecording = false;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
@@ -315,6 +312,10 @@ let countdownToken = 0;
 let sourcePrepareToken = 0;
 let componentDisposed = false;
 let currentInitRequestId = '';
+let initRevision = 0;
+let backgroundPreparing: Promise<void> | null = null;
+const screenshotResource = createResourceSlot();
+const nativePreviewResource = createResourceSlot();
 let inputRegionRevision = 0;
 
 const recordingPrepared = computed(() => recordingState.value === 'selecting-region');
@@ -949,6 +950,7 @@ function canvasToBlob(canvas: HTMLCanvasElement): Promise<Blob> {
 }
 
 async function runCaptureOcr() {
+  if (!ocrAvailable.value) { message.info('OCR 运行时尚未随服务打包，当前不可用。'); return; }
   if (!selection.value || ocrState.value.phase === 'recognizing') return;
   ocrState.value = nextCaptureOcrState(ocrState.value, { type: 'start' });
   const requestId = ocrState.value.requestId;
@@ -1064,31 +1066,9 @@ function stopWebStreams() {
 }
 
 async function cancelFileSession() {
-  const current = fileSessionId;
-  fileSessionId = '';
-  if (current) await host.request('image.recording.file.cancel', { sessionId: current }).catch(() => {});
-}
-
-async function blobToBase64(blob: Blob): Promise<string> {
-  return await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
-    reader.onerror = () => reject(reader.error ?? new Error('读取录制数据失败'));
-    reader.readAsDataURL(blob);
-  });
-}
-
-async function uploadRecordingBlob(blob: Blob) {
-  const chunkSize = 512 * 1024;
-  for (let offset = 0; offset < blob.size; offset += chunkSize) {
-    const base64 = await blobToBase64(blob.slice(offset, offset + chunkSize));
-    await host.request('image.recording.file.append', {
-      sessionId: fileSessionId,
-      sequence: fileChunkSequence,
-      base64
-    });
-    fileChunkSequence += 1;
-  }
+  const current = fileUpload;
+  fileUpload = null;
+  await current?.cancel();
 }
 
 async function composeRecordingStream(videoTrack: MediaStreamTrack): Promise<MediaStream> {
@@ -1188,8 +1168,9 @@ async function prepareSource(preserveSelection = false): Promise<boolean> {
       sourceLabel.value = prepared.sourceLabel;
       sourceW.value = prepared.sourceWidth;
       sourceH.value = prepared.sourceHeight;
+      nativePreviewResource.replace(prepared.preview);
       if (recordingSource.value !== 'region') {
-        bgSrc.value = prepared.previewUrl;
+        bgSrc.value = prepared.preview.resourceUrl;
       }
     } else {
       await prepareWebSource();
@@ -1276,13 +1257,10 @@ async function startWebRecording(region: CaptureRegion) {
   const videoTrack = canvasStream.getVideoTracks()[0];
   if (!videoTrack) throw new Error('无法创建区域录制轨道');
   recordingStream = await composeRecordingStream(videoTrack);
-  const session = await host.request<RecordingSession>('image.recording.file.begin', {
-    mime: recordingProfile.mimeType,
-    extension: recordingProfile.extension
-  });
-  fileSessionId = session.sessionId;
-  fileChunkSequence = 0;
-  writeQueue = Promise.resolve();
+  const upload = createRecordingUpload(host, recordingProfile);
+  fileUpload = upload;
+  await upload.begin();
+  if (componentDisposed) { await upload.cancel(); return; }
   writeError = null;
   discardWebRecording = false;
   recorder = new MediaRecorder(recordingStream, {
@@ -1291,26 +1269,28 @@ async function startWebRecording(region: CaptureRegion) {
     audioBitsPerSecond: 128_000
   });
   recorder.addEventListener('dataavailable', (event) => {
-    if (!event.data.size || !fileSessionId) return;
-    writeQueue = writeQueue.then(() => uploadRecordingBlob(event.data)).catch((error) => {
+    if (!event.data.size || discardWebRecording) return;
+    void upload.append(event.data).catch((error) => {
+      if (fileUpload !== upload || componentDisposed || discardWebRecording) return;
       writeError = error;
       if (recorder?.state !== 'inactive') recorder?.stop();
     });
   });
-  recorder.addEventListener('stop', () => void finishWebRecording(), { once: true });
+  recorder.addEventListener('stop', () => void finishWebRecording(upload), { once: true });
   recorder.addEventListener('error', (event) => {
+    if (fileUpload !== upload || componentDisposed || discardWebRecording) return;
     writeError = event.error;
     if (recorder?.state !== 'inactive') recorder?.stop();
   });
   recorder.start(1000);
 }
 
-async function finishWebRecording() {
+async function finishWebRecording(upload: ReturnType<typeof createRecordingUpload>) {
+  if (componentDisposed || discardWebRecording || fileUpload !== upload) { await upload.cancel(); return; }
   stopClock();
-  await writeQueue;
   stopWebStreams();
-  if (discardWebRecording) {
-    await cancelFileSession();
+  if (discardWebRecording || componentDisposed || fileUpload !== upload) {
+    await upload.cancel();
     return;
   }
   if (writeError) {
@@ -1319,20 +1299,20 @@ async function finishWebRecording() {
     recordingState.value = 'error';
     return;
   }
-  const current = fileSessionId;
-  fileSessionId = '';
   let saved: RecordingSaved;
   try {
-    saved = await host.request<RecordingSaved>('image.recording.file.finish', {
-      sessionId: current,
-      extension: recordingProfile?.extension ?? 'webm'
-    });
+    saved = await upload.finish<RecordingSaved>();
+    if (fileUpload === upload) fileUpload = null;
   } catch (error) {
     recordingError.value = String(error);
     recordingState.value = 'error';
     return;
   }
-  setRecordingState('complete');
+  if (componentDisposed || discardWebRecording) {
+    await host.request('image.recording.discard', { resourceId: saved.resourceId }).catch(() => {});
+    return;
+  }
+  recordingState.value = 'completed';
   try {
     await presentRecording(saved, recordingProfile?.extension ?? 'webm');
   } catch (error) {
@@ -1392,6 +1372,7 @@ async function startRecording() {
     } else {
       await startWebRecording(region);
     }
+    if (componentDisposed || token !== countdownToken) { await cleanupRecordingSource(); return; }
     setRecordingState('countdown-finished');
     startClock();
   } catch (error) {
@@ -1445,7 +1426,8 @@ async function stopRecording() {
     nativeSessionId = '';
     try {
       const saved = await host.request<RecordingSaved>('image.recording.stop', { sessionId: current });
-      setRecordingState('complete');
+      if (componentDisposed) return;
+      recordingState.value = 'completed';
       try {
         await presentRecording(saved, 'webm');
       } catch (error) {
@@ -1472,10 +1454,13 @@ async function cleanupRecordingSource() {
   countdownToken += 1;
   countdown.value = 0;
   stopClock();
+  discardWebRecording = true;
+  const cancellingFile = cancelFileSession();
+  let cancellingNative: Promise<unknown> = Promise.resolve();
   if (nativeSessionId) {
     const current = nativeSessionId;
     nativeSessionId = '';
-    await host.request('image.recording.cancel', { sessionId: current }).catch(() => {});
+    cancellingNative = host.request('image.recording.cancel', { sessionId: current }).catch(() => {});
   }
   if (recorder && recorder.state !== 'inactive') {
     discardWebRecording = true;
@@ -1483,8 +1468,8 @@ async function cleanupRecordingSource() {
   }
   recorder = null;
   stopWebStreams();
-  await writeQueue.catch(() => {});
-  await cancelFileSession();
+  nativePreviewResource.clear();
+  await Promise.allSettled([cancellingFile, cancellingNative]);
 }
 
 async function resetRecordingSource() {
@@ -1595,6 +1580,7 @@ async function confirm() {
     message.error(`提交失败：${String(err)}`);
     return;
   }
+  await host.closeWindow().catch(() => {});
   resetState();
 }
 
@@ -1612,6 +1598,7 @@ async function pinIt() {
     message.error(`钉图失败：${String(err)}`);
     return;
   }
+  await host.closeWindow().catch(() => {});
   resetState();
 }
 
@@ -1661,9 +1648,22 @@ watch(recordingState, (state, previous) => {
 });
 
 async function applyInitPayload(payload: InitPayload) {
-  if (payload.requestId === currentInitRequestId) return;
-  currentInitRequestId = payload.requestId;
+  if (componentDisposed || !payload.resourceId) return;
+  if (payload.resourceId === currentInitRequestId) {
+    if (screenshotResource.current?.resourceUrl !== payload.resourceUrl) {
+      screenshotResource.replace(payload);
+      screenshotBgSrc.value = payload.resourceUrl;
+      if (!nativeSessionId) bgSrc.value = payload.resourceUrl;
+      sourceCtx = null; sourceCanvas = null;
+    }
+    return;
+  }
+  currentInitRequestId = payload.resourceId;
+  const revision = ++initRevision;
   await cleanupRecordingSource();
+  if (componentDisposed || revision !== initRevision) return;
+  screenshotResource.replace(payload);
+  sourceCtx = null; sourceCanvas = null;
   screenshotBgSrc.value = payload.resourceUrl;
   bgSrc.value = screenshotBgSrc.value;
   const reportedUsableHeight = Number.isFinite(payload.usableHeight)
@@ -1677,12 +1677,10 @@ async function applyInitPayload(payload: InitPayload) {
   updateViewportMetrics();
   scale.value = payload.scaleFactor;
   windowList.value = payload.windows ?? [];
-  captureMode.value = payload.initialMode === 'recording' ? 'recording' : 'screenshot';
+  captureMode.value = props.initialMode;
   recordingOptions.value = payload.recordingOptions ?? recordingOptions.value;
-  if (nativeCapabilities.value.supported && !nativeCapabilities.value.audioSupported) {
-    recordingOptions.value.systemAudio = false;
-    recordingOptions.value.microphone = false;
-  }
+  if (!nativeCapabilities.value.systemAudioSupported) recordingOptions.value.systemAudio = false;
+  if (!nativeCapabilities.value.microphoneSupported) recordingOptions.value.microphone = false;
   recordingState.value = 'idle';
   recordingError.value = '';
   resetState();
@@ -1708,15 +1706,16 @@ onMounted(async () => {
   updateViewportMetrics();
   window.addEventListener('keydown', onKeydown);
   window.addEventListener('resize', updateViewportMetrics);
+  void host.request<{ ocr: boolean }>('image.capture.capabilities').then((capabilities) => {
+    ocrAvailable.value = capabilities.ocr;
+  }).catch(() => { ocrAvailable.value = false; });
   host.request<NativeRecordingCapabilities>('image.recording.capabilities')
     .then((capabilities) => {
       nativeCapabilities.value = capabilities;
       nativeCapabilitiesLoaded.value = true;
       capabilitiesError.value = '';
-      if (!capabilities.audioSupported) {
-        recordingOptions.value.systemAudio = false;
-        recordingOptions.value.microphone = false;
-      }
+      if (!capabilities.systemAudioSupported) recordingOptions.value.systemAudio = false;
+      if (!capabilities.microphoneSupported) recordingOptions.value.microphone = false;
     })
     .catch((error) => {
       nativeCapabilitiesLoaded.value = true;
@@ -1727,7 +1726,21 @@ onMounted(async () => {
   removeHostEvents = host.onEvent((event) => {
     if (event.type === 'image.capture.activated') {
       const payload = (event.payload ?? event) as unknown as InitPayload;
-      void applyInitPayload(payload);
+      if (payload.resourceId) void applyInitPayload(payload);
+      else void prepareBackground();
+    } else if (event.type === 'image.window.activated') {
+      const payload = event.payload as { recordingOptions?: RecordingOptions } | undefined;
+      if (payload?.recordingOptions) {
+        recordingOptions.value = { ...payload.recordingOptions };
+        if (!nativeCapabilities.value.systemAudioSupported) recordingOptions.value.systemAudio = false;
+        if (!nativeCapabilities.value.microphoneSupported) recordingOptions.value.microphone = false;
+      }
+    } else if (event.type === 'image.resource.release' && typeof event.resourceId === 'string') {
+      const releasedUrl = [screenshotResource.current, nativePreviewResource.current].find((resource) => resource?.resourceId === event.resourceId)?.resourceUrl;
+      screenshotResource.release(event.resourceId);
+      nativePreviewResource.release(event.resourceId);
+      if (!screenshotResource.current) screenshotBgSrc.value = '';
+      if (releasedUrl === bgSrc.value) { bgSrc.value = ''; sourceCtx = null; sourceCanvas = null; }
     } else if (event.type === 'image.recording.toggle') {
       handleRecordingToggle();
     } else if (event.type === 'image.recording.error') {
@@ -1738,14 +1751,34 @@ onMounted(async () => {
       recordingState.value = 'error';
     }
   });
-  const initial = await host.request<InitPayload>('image.capture.prepare', {
-    mode: props.initialMode
-  });
-  await applyInitPayload(initial);
+  await prepareBackground();
 });
+
+async function prepareBackground() {
+  if (backgroundPreparing) return backgroundPreparing;
+  backgroundPreparing = (async () => {
+    try {
+      const initial = await prepareCaptureEntry<InitPayload>(host, props.initialMode, {
+        async hide() {
+          backgroundHidden.value = true;
+          await nextTick();
+          await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+        },
+        show() { if (!componentDisposed) backgroundHidden.value = false; }
+      });
+      await applyInitPayload(initial);
+    } catch (error) {
+      if (!componentDisposed) message.error(String(error));
+    }
+  })().finally(() => { backgroundPreparing = null; });
+  return backgroundPreparing;
+}
 
 onUnmounted(() => {
   componentDisposed = true;
+  initRevision++;
+  screenshotResource.clear();
+  nativePreviewResource.clear();
   inputRegionRevision += 1;
   void host.setInputRegion(null).catch(() => {});
   window.removeEventListener('keydown', onKeydown);
@@ -1755,11 +1788,12 @@ onUnmounted(() => {
   window.removeEventListener('mousemove', onAdjustDragMove);
   window.removeEventListener('mouseup', onAdjustDragUp);
   void cleanupRecordingSource();
+  void host.closeWindow().catch(() => {});
 });
 </script>
 
 <template>
-  <div class="overlay-root">
+  <div v-show="!backgroundHidden" class="overlay-root">
     <img v-if="bgSrc && !isLive && !recordingStartPending" class="bg" :src="bgSrc" draggable="false" />
 
     <div v-if="!recordingActive" class="mode-panel" @mousedown.stop>

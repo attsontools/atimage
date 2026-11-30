@@ -21,6 +21,16 @@ function fakeHost(request: ImageHost['request']): ImageHost {
 }
 
 describe('image blob upload', () => {
+  it('rejects chunk sizes above the service limit before opening a session', async () => {
+    const request = vi.fn() as ImageHost['request'];
+    await expect(uploadBlob(fakeHost(request), new Blob(['a']), 'image/png', 1024 * 1024 + 1)).rejects.toThrow('IMAGE_BLOB_CHUNK_SIZE_INVALID');
+    expect(request).not.toHaveBeenCalled();
+  });
+  it('rejects empty blobs before opening a session', async () => {
+    const request = vi.fn() as ImageHost['request'];
+    await expect(uploadBlob(fakeHost(request), new Blob([]), 'image/png')).rejects.toThrow('IMAGE_BLOB_SIZE_INVALID');
+    expect(request).not.toHaveBeenCalled();
+  });
   it('sends bounded chunks in order and finishes with the byte length and sha256', async () => {
     const calls: Array<{ method: string; params: unknown }> = [];
     const request = vi.fn(async (method: string, params?: unknown) => {

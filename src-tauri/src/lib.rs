@@ -154,6 +154,10 @@ fn open_auxiliary(app: &AppHandle, id: &str, payload: Value) -> Result<()> {
         if let Some(window) = app.get_webview_window(id) {
             let _ = window.show();
             let _ = window.set_focus();
+            let _ = window.emit(
+                "image://event",
+                json!({"type":"image.window.activated","payload":payload}),
+            );
             let event_type = if id == "capture-overlay" {
                 "image.capture.activated"
             } else {
@@ -183,6 +187,11 @@ fn open_auxiliary(app: &AppHandle, id: &str, payload: Value) -> Result<()> {
         .transparent(true)
         .always_on_top(true)
         .resizable(!spec.overlay);
+    if !spec.overlay {
+        builder = builder
+            .min_inner_size(64.0, 64.0)
+            .max_inner_size(4096.0, 4096.0);
+    }
     if spec.overlay {
         if let Some(monitor) = app.primary_monitor().map_err(|_| policy_error())? {
             let scale = monitor.scale_factor();
@@ -347,6 +356,15 @@ async fn image_window_ready(
             .await?;
             window
                 .emit("image://event", event)
+                .map_err(|_| policy_error())?;
+        }
+    } else if matches!(window.label(), "capture-overlay" | "recording-overlay") {
+        if let Some(payload) = payload {
+            window
+                .emit(
+                    "image://event",
+                    json!({"type":"image.window.activated","payload":payload}),
+                )
                 .map_err(|_| policy_error())?;
         }
     }

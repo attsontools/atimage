@@ -52,7 +52,7 @@ async function loadShortcut() {
     registerError.value = shortcutInfo.value.registrationError ?? '';
   } catch (error) {
     console.warn('[capture] load shortcut failed', error);
-    registerError.value = '';
+    registerError.value = String(error);
   }
 }
 
@@ -95,7 +95,7 @@ async function applyShortcut() {
     });
     editing.value = false;
     recordingRaw.value = '';
-    registerError.value = '';
+    registerError.value = shortcutInfo.value.registrationError ?? '';
     message.success(`已切换到 ${shortcutLabel.value}`);
   } catch (error) {
     recordError.value = String(error);
@@ -107,7 +107,7 @@ async function restoreDefault() {
     shortcutInfo.value = await host.request<CaptureShortcutInfo>('image.capture.shortcut.set', {
       shortcut: shortcutInfo.value.defaultShortcut
     });
-    registerError.value = '';
+    registerError.value = shortcutInfo.value.registrationError ?? '';
     message.success(`已恢复默认 ${shortcutLabel.value}`);
   } catch (error) {
     message.error(String(error));

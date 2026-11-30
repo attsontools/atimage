@@ -13,7 +13,8 @@ import {
 import SystemShortcutNotice from '../ui/SystemShortcutNotice.vue';
 import SystemShortcutSetup from '../ui/SystemShortcutSetup.vue';
 import { formatShortcutForDisplay, keyEventToShortcut } from '../image/shortcut';
-import { usePendingRecordingResult, type RecordingResult } from '../image/appState';
+import { publishRecordingResult, usePendingRecordingResult, type RecordingResult } from '../image/appState';
+import { createResourceSlot } from '../../frontend/uiLifecycle';
 import {
   buildRecordingFileName,
   formatRecordingDuration,
@@ -23,16 +24,6 @@ import {
 } from './recording';
 
 type RecorderStatus = 'idle' | 'selecting' | 'recording' | 'paused' | 'stopping' | 'completed' | 'error';
-
-interface RecordingSaved {
-  resourceId: string;
-  resourceUrl: string;
-  name: string;
-  size: number;
-  sourceLabel: string;
-  elapsedMs: number;
-  extension: 'webm' | 'mp4';
-}
 
 interface RecordingShortcutInfo {
   shortcut: string;
@@ -44,7 +35,8 @@ interface RecordingShortcutInfo {
 
 interface NativeRecordingCapabilities {
   supported: boolean;
-  audioSupported: boolean;
+  systemAudioSupported: boolean;
+  microphoneSupported: boolean;
 }
 
 const props = withDefaults(defineProps<{
@@ -64,6 +56,7 @@ const profile = ref<RecordingProfile | null>(null);
 const capabilitiesLoaded = ref(false);
 const nativeRecordingSupported = ref(false);
 const nativeAudioSupported = ref(false);
+const nativeMicrophoneSupported = ref(false);
 const frameRate = ref(30);
 const resolution = ref('original');
 const systemAudio = ref(true);
@@ -92,29 +85,16 @@ const shortcutRegisterError = ref('');
 const shortcutRecorderEl = ref<HTMLDivElement | null>(null);
 const pendingRecordingResult = usePendingRecordingResult();
 
-let recorder: MediaRecorder | null = null;
-let displayStream: MediaStream | null = null;
-let microphoneStream: MediaStream | null = null;
-let recordingStream: MediaStream | null = null;
-let audioContext: AudioContext | null = null;
-let sessionId = '';
-let nativeSessionId = '';
-let writeQueue: Promise<void> = Promise.resolve();
-let writeError: unknown = null;
-let timer: ReturnType<typeof setInterval> | null = null;
-let startedAt = 0;
-let pausedAt = 0;
-let pausedTotal = 0;
 let disposing = false;
-let recordingChunkSequence = 0;
 let removeHostEvents: (() => void) | null = null;
+const previewResource = createResourceSlot();
 
 const nativeProfile: RecordingProfile = {
   mimeType: 'video/webm;codecs=vp8',
   extension: 'webm',
   label: 'WebM (VP8)'
 };
-const activeProfile = computed(() => nativeRecordingSupported.value ? nativeProfile : profile.value);
+const activeProfile = computed(() => profile.value ?? (nativeRecordingSupported.value ? nativeProfile : null));
 const supported = computed(() => capabilitiesLoaded.value && (nativeRecordingSupported.value
   || (profile.value !== null && !!navigator.mediaDevices?.getDisplayMedia)));
 const busy = computed(() => ['selecting', 'recording', 'paused', 'stopping'].includes(status.value));
@@ -167,14 +147,14 @@ async function loadNativeRecordingCapabilities() {
   try {
     const capabilities = await host.request<NativeRecordingCapabilities>('image.recording.capabilities');
     nativeRecordingSupported.value = capabilities.supported;
-    nativeAudioSupported.value = capabilities.audioSupported;
-    if (!capabilities.audioSupported) {
-      systemAudio.value = false;
-      microphone.value = false;
-    }
+    nativeAudioSupported.value = capabilities.systemAudioSupported;
+    nativeMicrophoneSupported.value = capabilities.microphoneSupported;
+    if (!capabilities.systemAudioSupported) systemAudio.value = false;
+    if (!capabilities.microphoneSupported) microphone.value = false;
   } catch {
     nativeRecordingSupported.value = false;
     nativeAudioSupported.value = true;
+    nativeMicrophoneSupported.value = true;
   } finally {
     capabilitiesLoaded.value = true;
   }
@@ -214,7 +194,7 @@ async function applyRecordingShortcut() {
     });
     shortcutEditing.value = false;
     shortcutRaw.value = '';
-    shortcutRegisterError.value = '';
+    shortcutRegisterError.value = shortcutInfo.value.registrationError ?? '';
     message.success(`已切换到 ${shortcutLabel.value}`);
   } catch (error) {
     shortcutError.value = String(error);
@@ -226,110 +206,11 @@ async function restoreRecordingShortcut() {
     shortcutInfo.value = await host.request<RecordingShortcutInfo>('image.recording.shortcut.set', {
       shortcut: shortcutInfo.value.defaultShortcut
     });
-    shortcutRegisterError.value = '';
+    shortcutRegisterError.value = shortcutInfo.value.registrationError ?? '';
     message.success(`已恢复默认 ${shortcutLabel.value}`);
   } catch (error) {
     message.error(String(error));
   }
-}
-
-function videoConstraints(): MediaTrackConstraints {
-  const constraints: MediaTrackConstraints = {
-    frameRate: { ideal: frameRate.value, max: frameRate.value }
-  };
-  if (resolution.value === '1080') {
-    constraints.width = { ideal: 1920 };
-    constraints.height = { ideal: 1080 };
-  } else if (resolution.value === '720') {
-    constraints.width = { ideal: 1280 };
-    constraints.height = { ideal: 720 };
-  }
-  return constraints;
-}
-
-async function blobToBase64(blob: Blob): Promise<string> {
-  return await new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
-    reader.onerror = () => reject(reader.error ?? new Error('读取录制数据失败'));
-    reader.readAsDataURL(blob);
-  });
-}
-
-async function uploadBlob(blob: Blob) {
-  const chunkSize = 512 * 1024;
-  for (let offset = 0; offset < blob.size; offset += chunkSize) {
-    const base64 = await blobToBase64(blob.slice(offset, offset + chunkSize));
-    const response = await host.request<{ bytesWritten: number }>('image.recording.file.append', {
-      sessionId,
-      sequence: recordingChunkSequence,
-      base64
-    });
-    recordingChunkSequence += 1;
-    bytesWritten.value = response.bytesWritten;
-  }
-}
-
-async function composeRecordingStream(screen: MediaStream): Promise<MediaStream> {
-  const audioTracks = [...screen.getAudioTracks()];
-  if (microphone.value) {
-    microphoneStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    audioTracks.push(...microphoneStream.getAudioTracks());
-  }
-  if (audioTracks.length <= 1) {
-    return new MediaStream([...screen.getVideoTracks(), ...audioTracks]);
-  }
-
-  audioContext = new AudioContext();
-  const destination = audioContext.createMediaStreamDestination();
-  for (const track of audioTracks) {
-    const source = audioContext.createMediaStreamSource(new MediaStream([track]));
-    source.connect(destination);
-  }
-  return new MediaStream([...screen.getVideoTracks(), ...destination.stream.getAudioTracks()]);
-}
-
-function startClock() {
-  startedAt = performance.now();
-  pausedAt = 0;
-  pausedTotal = 0;
-  elapsedMs.value = 0;
-  timer = setInterval(() => {
-    const end = pausedAt || performance.now();
-    elapsedMs.value = end - startedAt - pausedTotal;
-  }, 250);
-}
-
-function stopClock() {
-  if (timer) clearInterval(timer);
-  timer = null;
-}
-
-function stopStreams() {
-  displayStream?.getTracks().forEach((track) => track.stop());
-  microphoneStream?.getTracks().forEach((track) => track.stop());
-  recordingStream?.getTracks().forEach((track) => track.stop());
-  displayStream = null;
-  microphoneStream = null;
-  recordingStream = null;
-  if (audioContext) void audioContext.close();
-  audioContext = null;
-  if (previewEl.value) previewEl.value.srcObject = null;
-}
-
-async function cancelFileSession() {
-  const currentSession = sessionId;
-  sessionId = '';
-  if (currentSession) {
-    await host.request('image.recording.file.cancel', { sessionId: currentSession }).catch(() => {});
-  }
-}
-
-function failRecording(error: unknown) {
-  errorMessage.value = String(error);
-  status.value = 'error';
-  stopClock();
-  stopStreams();
 }
 
 async function loadRecordingPreview(resourceUrl: string) {
@@ -346,6 +227,7 @@ function onPreviewLoadedMetadata() {
   if (!video) return;
   previewReady.value = true;
   previewError.value = '';
+  if (elapsedMs.value === 0 && Number.isFinite(video.duration)) elapsedMs.value = Math.round(video.duration * 1000);
   if (video.duration > 0 && video.currentTime === 0) {
     video.currentTime = Math.min(0.01, video.duration);
   }
@@ -374,35 +256,6 @@ async function togglePreviewPlayback() {
   }
 }
 
-async function finishRecording() {
-  stopClock();
-  stopStreams();
-  await writeQueue;
-  if (disposing) return;
-  if (writeError) {
-    await cancelFileSession();
-    failRecording(writeError);
-    return;
-  }
-
-  const currentSession = sessionId;
-  sessionId = '';
-  try {
-    const saved = await host.request<RecordingSaved>('image.recording.file.finish', {
-      sessionId: currentSession,
-      extension: activeProfile.value?.extension ?? 'webm'
-    });
-    recordingResourceId.value = saved.resourceId;
-    bytesWritten.value = saved.size;
-    sourceLabel.value = saved.sourceLabel;
-    elapsedMs.value = saved.elapsedMs;
-    status.value = 'completed';
-    await loadRecordingPreview(saved.resourceUrl);
-  } catch (error) {
-    failRecording(error);
-  }
-}
-
 async function startRecording() {
   errorMessage.value = '';
   status.value = 'selecting';
@@ -426,7 +279,12 @@ async function startRecording() {
 }
 
 async function applyOverlayResult(result: RecordingResult) {
+  if (disposing) return;
+  if (recordingResourceId.value !== result.resourceId) savedName.value = '';
+  if (recordingResourceId.value && recordingResourceId.value !== result.resourceId) discardCachedRecording();
+  previewResource.replace(result);
   recordingResourceId.value = result.resourceId;
+  profile.value = { mimeType: `video/${result.extension}`, extension: result.extension, label: result.extension.toUpperCase() };
   bytesWritten.value = result.size;
   sourceLabel.value = result.sourceLabel;
   elapsedMs.value = result.elapsedMs;
@@ -448,12 +306,12 @@ async function saveCompletedRecording() {
     const target = await host.pickSavePath({ suggestedName: fileName });
     if (!target) return;
 
-    const saved = await host.request<{ name: string; size: number }>('image.recording.save', {
+    const saved = await host.request<{ name: string; byteLength: number }>('image.recording.save', {
       resourceId: recordingResourceId.value,
       outputToken: target.token
     });
     savedName.value = saved.name;
-    bytesWritten.value = saved.size;
+    bytesWritten.value = saved.byteLength;
     message.success('录屏已保存');
   } catch (error) {
     message.error(String(error));
@@ -471,6 +329,7 @@ function discardCachedRecording() {
     previewEl.value.load();
   }
   previewUrl.value = '';
+  previewResource.clear();
   previewReady.value = false;
   previewPlaying.value = false;
   previewError.value = '';
@@ -478,69 +337,15 @@ function discardCachedRecording() {
 }
 
 async function pauseRecording() {
-  if (nativeSessionId) {
-    try {
-      await host.request('image.recording.pause', { sessionId: nativeSessionId });
-      pausedAt = performance.now();
-      status.value = 'paused';
-    } catch (error) {
-      const currentSession = nativeSessionId;
-      nativeSessionId = '';
-      await host.request('image.recording.cancel', { sessionId: currentSession }).catch(() => {});
-      failRecording(error);
-    }
-    return;
-  }
-  if (recorder?.state !== 'recording') return;
-  recorder.pause();
-  pausedAt = performance.now();
-  status.value = 'paused';
+  await host.openWindow('recording-overlay');
 }
 
 async function resumeRecording() {
-  if (nativeSessionId) {
-    try {
-      await host.request('image.recording.resume', { sessionId: nativeSessionId });
-      pausedTotal += performance.now() - pausedAt;
-      pausedAt = 0;
-      status.value = 'recording';
-    } catch (error) {
-      const currentSession = nativeSessionId;
-      nativeSessionId = '';
-      await host.request('image.recording.cancel', { sessionId: currentSession }).catch(() => {});
-      failRecording(error);
-    }
-    return;
-  }
-  if (recorder?.state !== 'paused') return;
-  recorder.resume();
-  pausedTotal += performance.now() - pausedAt;
-  pausedAt = 0;
-  status.value = 'recording';
+  await host.openWindow('recording-overlay');
 }
 
 async function stopRecording() {
-  if (nativeSessionId) {
-    const currentSession = nativeSessionId;
-    nativeSessionId = '';
-    status.value = 'stopping';
-    stopClock();
-    try {
-      const saved = await host.request<RecordingSaved>('image.recording.stop', {
-        sessionId: currentSession
-      });
-      recordingResourceId.value = saved.resourceId;
-      bytesWritten.value = saved.size;
-      status.value = 'completed';
-      await loadRecordingPreview(saved.resourceUrl);
-    } catch (error) {
-      failRecording(error);
-    }
-    return;
-  }
-  if (!recorder || recorder.state === 'inactive') return;
-  status.value = 'stopping';
-  recorder.stop();
+  await host.openWindow('recording-overlay');
 }
 
 function resetRecording() {
@@ -552,8 +357,6 @@ function resetRecording() {
   elapsedMs.value = 0;
   bytesWritten.value = 0;
   errorMessage.value = '';
-  recorder = null;
-  nativeSessionId = '';
 }
 
 async function toggleRecordingFromShortcut() {
@@ -572,13 +375,19 @@ async function toggleRecordingFromShortcut() {
 onMounted(() => {
   void loadRecordingShortcut();
   void loadNativeRecordingCapabilities();
-  drainOverlayResult();
   if (typeof MediaRecorder !== 'undefined') {
     profile.value = selectRecordingProfile((mimeType) => MediaRecorder.isTypeSupported(mimeType));
   }
+  drainOverlayResult();
   removeHostEvents = host.onEvent((event) => {
-    if (event.type !== 'image.recording.completed') return;
-    void applyOverlayResult(event as unknown as RecordingResult);
+    if (event.type === 'image.resource.release' && event.resourceId === recordingResourceId.value) {
+      previewResource.release(recordingResourceId.value);
+      recordingResourceId.value = '';
+      previewUrl.value = '';
+      previewReady.value = false;
+      previewPlaying.value = false;
+      status.value = 'idle';
+    }
   });
 });
 
@@ -588,17 +397,15 @@ watch(pendingRecordingResult.pending, (result) => {
 
 onBeforeUnmount(() => {
   disposing = true;
-  stopClock();
-  if (recorder?.state !== 'inactive') recorder?.stop();
-  if (nativeSessionId) {
-    void host.request('image.recording.cancel', { sessionId: nativeSessionId }).catch(() => {});
-    nativeSessionId = '';
-  }
   removeHostEvents?.();
   removeHostEvents = null;
-  stopStreams();
-  void cancelFileSession();
-  discardCachedRecording();
+  if (recordingResourceId.value) publishRecordingResult({
+    resourceId: recordingResourceId.value, resourceUrl: previewUrl.value,
+    name: savedName.value || `recording.${activeProfile.value?.extension ?? 'webm'}`,
+    extension: activeProfile.value?.extension ?? 'webm', size: bytesWritten.value,
+    sourceLabel: sourceLabel.value, elapsedMs: elapsedMs.value
+  }, true);
+  previewResource.clear();
 });
 </script>
 
@@ -775,8 +582,8 @@ onBeforeUnmount(() => {
             <n-switch
               v-model:value="microphone"
               size="small"
-              :disabled="busy || !nativeAudioSupported"
-              :title="nativeAudioSupported ? undefined : 'Wayland 原生录屏暂不支持麦克风'"
+              :disabled="busy || !nativeMicrophoneSupported"
+              :title="nativeMicrophoneSupported ? undefined : '当前平台暂不支持麦克风'"
             />
           </label>
         </section>

@@ -3,6 +3,24 @@ import { describe, expect, it, vi } from 'vitest';
 import { createStandaloneHost } from '../src/frontend/standaloneHost';
 
 describe('standalone image host', () => {
+  it('registers one global listener and replays activation to a later pin subscriber', async () => {
+    let deliver!: (event: { payload: unknown }) => void;
+    const invoke = vi.fn(async (_command: string) => undefined);
+    const listen = vi.fn(async (_event: string, listener: typeof deliver) => { deliver = listener; return () => undefined; });
+    const host = createStandaloneHost({ invoke, listen, open: vi.fn(async () => null), save: vi.fn(async () => null) });
+    const first = vi.fn(), second = vi.fn();
+    host.onEvent(first);
+    await Promise.resolve(); await Promise.resolve();
+    deliver({ payload: { type: 'image.pin.activated', resourceId: 'pin-one', resourceUrl: 'trusted:pin' } });
+    const remove = host.onEvent(second);
+    expect(second).toHaveBeenCalledWith({ type: 'image.pin.activated', resourceId: 'pin-one', resourceUrl: 'trusted:pin' });
+    expect(listen).toHaveBeenCalledTimes(1);
+    expect(invoke.mock.calls.filter(([command]) => command === 'image_window_ready')).toHaveLength(1);
+    remove();
+    deliver({ payload: { type: 'image.resource.release', resourceId: 'pin-one' } });
+    expect(second).toHaveBeenCalledTimes(1);
+    await host.dispose();
+  });
   it('connects to the service and maps requests', async () => {
     const invoke = vi.fn(async () => ({ ok: true }));
     const host = createStandaloneHost({

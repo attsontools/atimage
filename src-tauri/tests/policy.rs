@@ -2,6 +2,24 @@ use atimage_desktop::policy::{
     auxiliary, shortcut_entries, validate_control, validate_size, ResourceSessions,
 };
 use serde_json::json;
+
+#[test]
+fn accepts_only_bounded_main_overlay_settings() {
+    assert!(auxiliary("capture-overlay", &json!({"source":"main"})).is_ok());
+    let payload = json!({"source":"main","recordingOptions":{"resolution":"1080","frameRate":60,"systemAudio":true,"microphone":false}});
+    assert!(auxiliary("recording-overlay", &payload).is_ok());
+    assert!(auxiliary("capture-overlay", &payload).is_err());
+    for invalid in [
+        json!({"source":"main","recordingOptions":{"resolution":"8k","frameRate":30,"systemAudio":true,"microphone":false}}),
+        json!({"source":"main","recordingOptions":{"resolution":"720","frameRate":121,"systemAudio":true,"microphone":false}}),
+        json!({"source":"main","recordingOptions":{"resolution":"720","frameRate":0,"systemAudio":true,"microphone":false}}),
+        json!({"source":"main","recordingOptions":{"resolution":"720","frameRate":30,"systemAudio":true,"microphone":false,"path":"private"}}),
+        json!({"source":"globalShortcut","recordingOptions":{"resolution":"720","frameRate":30,"systemAudio":true,"microphone":false}}),
+        json!({"source":"main","extra":true}),
+    ] {
+        assert!(auxiliary("recording-overlay", &invalid).is_err());
+    }
+}
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[test]

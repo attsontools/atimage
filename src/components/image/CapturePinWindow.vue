@@ -1,12 +1,37 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from 'vue';
 import { host } from '@runtime-host';
+import { createResourceSlot, pinSize } from '../../frontend/uiLifecycle';
 
 const resourceId = ref('');
 const resourceUrl = ref('');
 const menuOpen = ref(false);
 const menuPos = ref({ x: 0, y: 0 });
 let removeEvents: (() => void) | null = null;
+const resource = createResourceSlot();
+let disposed = false;
+let naturalWidth = 1, naturalHeight = 1, zoom = 1;
+let resizeRevision = 0;
+
+async function resize(zoomFactor: number) {
+  const size = pinSize(naturalWidth, naturalHeight, zoomFactor);
+  const revision = ++resizeRevision;
+  zoom = size.width / naturalWidth;
+  await host.resizeWindow(size).catch((error) => console.warn('[pin] resize failed', error));
+  if (revision !== resizeRevision || disposed) return;
+}
+
+function onImageLoad(event: Event) {
+  const image = event.target as HTMLImageElement;
+  naturalWidth = image.naturalWidth;
+  naturalHeight = image.naturalHeight;
+  void resize(Math.min(1, 800 / naturalWidth, 600 / naturalHeight));
+}
+
+function onWheel(event: WheelEvent) {
+  if (!resourceId.value) return;
+  void resize(zoom * (event.deltaY < 0 ? 1.1 : 1 / 1.1));
+}
 
 const imageSrc = computed(() => resourceUrl.value);
 
@@ -17,6 +42,8 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 async function close() {
+  resource.clear();
+  resourceId.value = ''; resourceUrl.value = '';
   try {
     await host.closeWindow();
   } catch (err) {
@@ -62,19 +89,30 @@ function startDrag(event: MouseEvent) {
 
 onMounted(() => {
   removeEvents = host.onEvent((event) => {
+    if (event.type === 'image.resource.release' && event.resourceId === resourceId.value) {
+      resource.release(resourceId.value);
+      void close();
+      return;
+    }
     if (event.type !== 'image.pin.activated') return;
-    if (typeof event.resourceId === 'string') resourceId.value = event.resourceId;
-    if (typeof event.resourceUrl === 'string') resourceUrl.value = event.resourceUrl;
+    if (disposed || typeof event.resourceId !== 'string' || typeof event.resourceUrl !== 'string') return;
+    resource.replace({ resourceId: event.resourceId, resourceUrl: event.resourceUrl });
+    resourceId.value = event.resourceId;
+    resourceUrl.value = event.resourceUrl;
   });
   window.addEventListener('keydown', onKeydown);
   window.addEventListener('click', closeMenu);
 });
 
 onUnmounted(() => {
+  disposed = true;
+  resizeRevision++;
+  resource.clear();
   window.removeEventListener('keydown', onKeydown);
   window.removeEventListener('click', closeMenu);
   removeEvents?.();
   removeEvents = null;
+  void host.closeWindow().catch(() => {});
 });
 </script>
 
@@ -84,12 +122,14 @@ onUnmounted(() => {
     @mousedown="startDrag"
     @contextmenu.prevent="openMenu"
     @dblclick="close"
+    @wheel.prevent="onWheel"
   >
     <img
       v-if="imageSrc"
       :src="imageSrc"
       draggable="false"
       class="pin-image"
+      @load="onImageLoad"
     />
 
     <div
@@ -100,6 +140,7 @@ onUnmounted(() => {
     >
       <button @click="copyToClipboard">复制到剪贴板</button>
       <button @click="saveAs">另存为...</button>
+      <button @click="resize(1)">原始尺寸</button>
       <div class="divider"></div>
       <button @click="close">关闭</button>
     </div>
@@ -121,9 +162,8 @@ onUnmounted(() => {
   width: 100%;
   height: 100%;
   -webkit-user-drag: none;
-  border-radius: 4px;
-  box-shadow: 0 4px 24px rgba(0, 0, 0, 0.35);
-  /* Events fall through to .pin-root so data-tauri-drag-region + right-click work over the image */
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-pop);
   pointer-events: none;
 }
 
@@ -131,10 +171,10 @@ onUnmounted(() => {
   position: fixed;
   min-width: 160px;
   padding: 4px;
-  background: rgba(30, 30, 30, 0.98);
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 6px;
-  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.4);
+  background: var(--bg-overlay);
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-pop);
   z-index: 100;
   display: grid;
   gap: 2px;
@@ -143,16 +183,16 @@ onUnmounted(() => {
   padding: 6px 10px;
   border: none;
   background: transparent;
-  color: #fff;
+  color: var(--text);
   text-align: left;
-  font-size: 13px;
+  font-size: var(--fs-md);
   cursor: pointer;
-  border-radius: 4px;
+  border-radius: var(--radius-sm);
 }
-.pin-menu button:hover { background: rgba(255, 255, 255, 0.12); }
+.pin-menu button:hover { background: var(--bg-elev-2); }
 .pin-menu .divider {
   height: 1px;
-  background: rgba(255, 255, 255, 0.1);
+  background: var(--line-strong);
   margin: 4px 6px;
 }
 </style>

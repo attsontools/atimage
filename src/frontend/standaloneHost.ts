@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { open, save } from '@tauri-apps/plugin-dialog';
+import { createHostEvents } from './hostEvents';
 
 import type {
   ImageEvent,
@@ -33,6 +34,9 @@ export function createStandaloneHost(
 ): ImageHost {
   const removers = new Set<() => void>();
   const pendingListeners = new Set<Promise<void>>();
+  const events = createHostEvents();
+  let started = false;
+  let disposed = false;
 
   return {
     async ready() {
@@ -66,30 +70,25 @@ export function createStandaloneHost(
       await dependencies.invoke('image_close_window');
     },
     onEvent(listener) {
-      let active = true;
-      let registeredRemove: (() => void) | null = null;
+      const removeListener = events.subscribe(listener);
+      if (started || disposed) return removeListener;
+      started = true;
       const registration = dependencies.listen('image://event', (event) => {
-        listener(event.payload as ImageEvent);
+        events.deliver(event.payload as ImageEvent);
       }).then((remove) => {
-        if (!active) {
+        if (disposed) {
           remove();
           return;
         }
-        registeredRemove = remove;
         removers.add(remove);
         void dependencies.invoke('image_window_ready').catch(() => undefined);
-      }).finally(() => pendingListeners.delete(registration));
+      }).catch(() => { started = false; }).finally(() => pendingListeners.delete(registration));
       pendingListeners.add(registration);
-      return () => {
-        if (!active) return;
-        active = false;
-        if (registeredRemove) {
-          registeredRemove();
-          removers.delete(registeredRemove);
-        }
-      };
+      return removeListener;
     },
     async dispose() {
+      disposed = true;
+      events.clear();
       await Promise.allSettled([...pendingListeners]);
       for (const remove of removers) remove();
       removers.clear();

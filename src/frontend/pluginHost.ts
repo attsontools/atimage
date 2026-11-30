@@ -8,6 +8,7 @@ import type {
   PickedSavePath
 } from './host';
 import { isProcessMethod } from './host';
+import { createHostEvents } from './hostEvents';
 
 const APP_ID = 'com.attson.image';
 const REQUIRED_CAPABILITIES = [
@@ -35,6 +36,9 @@ export function createPluginHost(
   let connection: PluginConnection | null = null;
   let removeThemeListener: (() => void) | null = null;
   const eventListeners = new Set<() => void>();
+  let events = createHostEvents();
+  let removeNotification: (() => void) | null = null;
+  let removeActivation: (() => void) | null = null;
 
   function requireConnection() {
     if (!connection) throw new Error('IMAGE_SERVICE_NOT_CONNECTED');
@@ -44,6 +48,12 @@ export function createPluginHost(
   function removeEvents() {
     for (const remove of eventListeners) remove();
     eventListeners.clear();
+    removeNotification?.();
+    removeNotification = null;
+    removeActivation?.();
+    removeActivation = null;
+    events.clear();
+    events = createHostEvents();
   }
 
   return {
@@ -64,6 +74,16 @@ export function createPluginHost(
       }
       dependencies.applyTheme(handshake.theme);
       removeThemeListener = connection.onThemeChange?.(dependencies.applyTheme) ?? null;
+      removeNotification = connection.onNotification('host.image.event', (event) => events.deliver(parseImageEvent(event)));
+      removeActivation = connection.onNotification('host.ui.activated', (value) => {
+        const activation = asRecord(value);
+        const payload = asRecord(activation.payload ?? {});
+        if (activation.windowId === 'pin') events.deliver({ ...payload, type: 'image.pin.activated' });
+        else if (activation.windowId === 'capture-overlay' || activation.windowId === 'recording-overlay') {
+          events.deliver({ type: 'image.window.activated', payload });
+          events.deliver({ type: activation.windowId === 'capture-overlay' ? 'image.capture.activated' : 'image.recording.toggle', payload });
+        }
+      });
     },
     async request<T>(method: ImageMethod, params: unknown = {}): Promise<T> {
       const hostMethod = isProcessMethod(method) ? 'host.image.process' : 'host.image.capture';
@@ -103,16 +123,14 @@ export function createPluginHost(
       await requireConnection().call('host.ui.close', {});
     },
     onEvent(listener) {
-      const removeNotification = requireConnection().onNotification(
-        'host.image.event',
-        (event) => listener(parseImageEvent(event))
-      );
+      requireConnection();
+      const removeListener = events.subscribe(listener);
       let active = true;
       const remove = () => {
         if (!active) return;
         active = false;
         eventListeners.delete(remove);
-        removeNotification();
+        removeListener();
       };
       eventListeners.add(remove);
       return remove;

@@ -33,6 +33,33 @@ function baseConnection() {
 }
 
 describe('plugin image host', () => {
+  it('keeps one event subscription and replays activation to a mounted pin instance', async () => {
+    let notify!: (event: unknown) => void;
+    const active = connection({ onNotification: vi.fn((method: string, listener: typeof notify) => { if (method === 'host.image.event') notify = listener; return () => undefined; }) });
+    const host = createPluginHost(async () => active);
+    await host.ready();
+    host.onEvent(vi.fn());
+    notify({ type: 'image.pin.activated', resourceId: 'pin-two', resourceUrl: 'trusted:two' });
+    const pin = vi.fn();
+    host.onEvent(pin);
+    expect(pin).toHaveBeenCalledWith({ type: 'image.pin.activated', resourceId: 'pin-two', resourceUrl: 'trusted:two' });
+    expect(active.onNotification).toHaveBeenCalledTimes(2);
+    await host.dispose();
+  });
+  it('maps auxiliary activation into the image boundary for pins and recording settings', async () => {
+    const notifications = new Map<string, (event: unknown) => void>();
+    const active = connection({ onNotification: vi.fn((method: string, listener: (event: unknown) => void) => { notifications.set(method, listener); return () => undefined; }) });
+    const host = createPluginHost(async () => active);
+    await host.ready();
+    const listener = vi.fn();
+    host.onEvent(listener);
+    const payload = { resourceId: 'pin', resourceUrl: 'trusted:pin' };
+    notifications.get('host.ui.activated')?.({ windowId: 'pin', payload });
+    expect(listener).toHaveBeenCalledWith({ ...payload, type: 'image.pin.activated' });
+    notifications.get('host.ui.activated')?.({ windowId: 'recording-overlay', payload: { source: 'main' } });
+    expect(listener).toHaveBeenCalledWith({ type: 'image.window.activated', payload: { source: 'main' } });
+    await host.dispose();
+  });
   it('requires the complete capability set and routes exact service domains', async () => {
     const active = connection();
     const applyTheme = vi.fn();
@@ -85,8 +112,8 @@ describe('plugin image host', () => {
   it('delivers image events and rejects a missing capability', async () => {
     let notify: ((event: unknown) => void) | undefined;
     const active = connection({
-      onNotification: vi.fn((_method: string, listener: (event: unknown) => void) => {
-        notify = listener;
+      onNotification: vi.fn((method: string, listener: (event: unknown) => void) => {
+        if (method === 'host.image.event') notify = listener;
         return () => undefined;
       })
     });

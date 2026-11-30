@@ -37,11 +37,23 @@ pub fn auxiliary(id: &str, payload: &Value) -> Result<Auxiliary> {
     let object = payload.as_object().ok_or_else(policy_error)?;
     match id {
         "capture-overlay" | "recording-overlay" => {
-            if object.len() > 1
-                || object
-                    .iter()
-                    .any(|(key, value)| key != "source" || value != "globalShortcut")
-            {
+            let plain = object.is_empty()
+                || (object.len() == 1
+                    && matches!(
+                        object.get("source").and_then(Value::as_str),
+                        Some("main" | "globalShortcut")
+                    ));
+            let main_recording = id == "recording-overlay"
+                && object.len() == 2
+                && object.get("source") == Some(&serde_json::json!("main"))
+                && object.get("recordingOptions").is_some_and(|options| {
+                    serde_json::from_value::<atimage::protocol::RecordingOptions>(options.clone())
+                        .is_ok_and(|options| {
+                            matches!(options.resolution.as_str(), "original" | "1080" | "720")
+                                && (1..=120).contains(&options.frame_rate)
+                        })
+                });
+            if !plain && !main_recording {
                 return Err(policy_error());
             }
             Ok(Auxiliary {

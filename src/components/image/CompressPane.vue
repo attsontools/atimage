@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue';
 import { NAlert, NButton, NInput, NInputGroup, NSlider } from 'naive-ui';
 import { host } from '@runtime-host';
+import { takeGrant } from '../../frontend/uiLifecycle';
 import type { PickedDirectory, PickedImageFile } from '../../frontend/host';
 import Panel from '../ui/Panel.vue';
 
@@ -86,10 +87,13 @@ async function startCompress() {
   }
 
   submitting.value = true;
+  const inputs = inputFiles.value;
+  inputFiles.value = [];
+  const output = takeGrant(outputDirectory)!;
   try {
     const response = await host.request<CompressResponse>('image.compress', {
-      inputTokens: inputFiles.value.map((file) => file.token),
-      outputToken: outputDirectory.value.token,
+      inputTokens: inputs.map((file) => file.token),
+      outputToken: output.token,
       quality: quality.value
     });
     succeeded.value = response.succeeded;

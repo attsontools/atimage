@@ -2,6 +2,7 @@
 import { ref } from 'vue';
 import { NAlert, NButton, NInput, NInputGroup } from 'naive-ui';
 import { host } from '@runtime-host';
+import { takeGrant } from '../../frontend/uiLifecycle';
 import type { PickedDirectory, PickedImageFile } from '../../frontend/host';
 import Panel from '../ui/Panel.vue';
 
@@ -25,7 +26,7 @@ async function pickFile() {
     const [selected] = await host.pickFiles({ multiple: false });
     if (selected) {
       inputFile.value = selected;
-      await readExif();
+      fields.value = [];
     }
   } catch (err) {
     notice.value = String(err);
@@ -47,9 +48,10 @@ async function readExif() {
   }
   loading.value = true;
   notice.value = '';
+  const input = takeGrant(inputFile)!;
   try {
     const result = await host.request<ExifField[]>('image.exif.read', {
-      inputToken: inputFile.value.token
+      inputToken: input.token
     });
     fields.value = result;
     if (result.length === 0) {
@@ -75,10 +77,12 @@ async function stripExif() {
     return;
   }
   stripping.value = true;
+  const input = takeGrant(inputFile)!;
+  const output = takeGrant(outputDirectory)!;
   try {
     const response = await host.request<{ outputName: string }>('image.exif.strip', {
-      inputToken: inputFile.value.token,
-      outputToken: outputDirectory.value.token
+      inputToken: input.token,
+      outputToken: output.token
     });
     success.value = `已生成无 EXIF 副本：${response.outputName}`;
   } catch (err) {
@@ -101,7 +105,7 @@ async function stripExif() {
             placeholder="选择 JPEG 图片以查看 EXIF"
           />
           <n-button secondary @click="pickFile">选择图片</n-button>
-          <n-button secondary :loading="loading" @click="readExif">读取</n-button>
+          <n-button secondary :loading="loading" :disabled="!inputFile || loading || stripping" @click="readExif">读取</n-button>
         </n-input-group>
       </div>
     </Panel>

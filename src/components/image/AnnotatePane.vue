@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onActivated, onMounted, ref, watch } from 'vue';
+import { computed, onActivated, onMounted, onUnmounted, ref, watch } from 'vue';
 import { NAlert, NButton, NColorPicker, NInput, NInputNumber, NSelect } from 'naive-ui';
 import { host } from '@runtime-host';
 import { uploadBlob } from '../../frontend/blobUpload';
+import { createResourceSlot, type ResourceReference } from '../../frontend/uiLifecycle';
 import Panel from '../ui/Panel.vue';
 import { usePendingAnnotateImage } from './appState';
 
@@ -31,6 +32,24 @@ const image = ref<HTMLImageElement | null>(null);
 const drawing = ref(false);
 const startPoint = ref<{ x: number; y: number } | null>(null);
 const previewPoint = ref<{ x: number; y: number } | null>(null);
+const resource = createResourceSlot();
+let loadRevision = 0;
+let disposed = false;
+const removeEvents = host.onEvent((event) => {
+  if (event.type !== 'image.resource.release' || event.resourceId !== resource.current?.resourceId) return;
+  resource.release(String(event.resourceId));
+  loadRevision++;
+  image.value = null;
+  shapes.value = [];
+  draw();
+});
+onUnmounted(() => {
+  disposed = true;
+  loadRevision++;
+  removeEvents();
+  resource.clear();
+  image.value = null;
+});
 
 const toolOptions = [
   { label: '矩形', value: 'rect' },
@@ -45,32 +64,37 @@ async function pickFile() {
   try {
     const [selected] = await host.pickFiles({ multiple: false });
     if (selected) {
-      const preview = await host.request<{ resourceUrl: string; name: string }>('image.file.preview', {
+      const preview = await host.request<ResourceReference & { name: string }>('image.file.preview', {
         inputToken: selected.token
       });
       inputName.value = preview.name;
-      await loadImage(preview.resourceUrl);
+      await loadImage(preview);
     }
   } catch (err) {
     notice.value = String(err);
   }
 }
 
-async function loadImage(resourceUrl: string) {
+async function loadImage(reference: ResourceReference) {
+  if (disposed) return;
+  const revision = ++loadRevision;
+  resource.replace(reference);
   return new Promise<void>((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
     img.onload = () => {
+      if (disposed || revision !== loadRevision) { resolve(); return; }
       image.value = img;
       shapes.value = [];
       draw();
       resolve();
     };
     img.onerror = () => {
+      if (disposed || revision !== loadRevision) { resolve(); return; }
       notice.value = '加载图片失败';
       reject(new Error('load failed'));
     };
-    img.src = resourceUrl;
+    img.src = reference.resourceUrl;
   });
 }
 
@@ -270,7 +294,7 @@ async function drainPending() {
   const resource = consume();
   if (resource) {
     inputName.value = resource.name;
-    await loadImage(resource.resourceUrl);
+    await loadImage(resource);
   }
 }
 

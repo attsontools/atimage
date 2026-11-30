@@ -15,9 +15,10 @@ export async function uploadBlob(
   mime: ImageMime,
   chunkBytes = DEFAULT_CHUNK_BYTES
 ): Promise<UploadedImageResource> {
-  if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0) {
+  if (!Number.isSafeInteger(chunkBytes) || chunkBytes <= 0 || chunkBytes > 1024 * 1024) {
     throw new Error('IMAGE_BLOB_CHUNK_SIZE_INVALID');
   }
+  if (blob.size === 0 || blob.size > 50 * 1024 * 1024) throw new Error('IMAGE_BLOB_SIZE_INVALID');
 
   const bytes = new Uint8Array(await blob.arrayBuffer());
   const opened = await imageHost.request<{ sessionId: string }>('image.blob.begin', {

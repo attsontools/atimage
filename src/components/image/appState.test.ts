@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   publishAnnotateImage,
   publishRecordingResult,
+  releaseImageResource,
   requestCaptureMode,
   usePendingAnnotateImage,
   usePendingRecordingResult,
@@ -9,6 +10,17 @@ import {
 } from './appState';
 
 describe('application image handoffs', () => {
+  it('keeps a newer pending completion when an old view is retained during teardown', () => {
+    const result = { resourceId: 'new', resourceUrl: 'trusted:new', name: 'new.mp4', size: 10, sourceLabel: '录屏', elapsedMs: 100, extension: 'mp4' as const };
+    publishRecordingResult(result);
+    publishRecordingResult({ ...result, resourceId: 'old' }, true);
+    expect(usePendingRecordingResult().consume()?.resourceId).toBe('new');
+  });
+  it('drops pending handoffs for a revoked resource', () => {
+    publishAnnotateImage({ resourceId: 'revoked', resourceUrl: 'trusted:revoked', name: 'image' });
+    releaseImageResource('revoked');
+    expect(usePendingAnnotateImage().consume()).toBeNull();
+  });
   it('hands a recording toggle request to the capture workspace once', () => {
     requestCaptureMode('recording', true);
     const request = useRequestedCaptureMode();

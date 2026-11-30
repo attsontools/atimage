@@ -2,6 +2,7 @@
 import { ref } from 'vue';
 import { NAlert, NButton, NInput, NInputGroup, NSelect } from 'naive-ui';
 import { host } from '@runtime-host';
+import { takeGrant } from '../../frontend/uiLifecycle';
 import type { PickedImageFile } from '../../frontend/host';
 import Panel from '../ui/Panel.vue';
 
@@ -37,9 +38,10 @@ async function runOcr() {
     return;
   }
   loading.value = true;
+  const input = takeGrant(inputFile)!;
   try {
     const response = await host.request<{ text: string }>('image.ocr.run', {
-      inputToken: inputFile.value.token,
+      inputToken: input.token,
       languages: langs.value
     });
     text.value = response.text;
@@ -74,6 +76,7 @@ function mergeParagraphs() {
 
 <template>
   <div class="ocr-pane">
+    <n-alert type="info" :bordered="false">OCR 运行时尚未随服务打包，当前不可用。</n-alert>
     <Panel title="输入">
       <div class="form">
         <label class="field">
