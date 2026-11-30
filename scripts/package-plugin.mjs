@@ -4,6 +4,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { requireSemver } from './version.mjs';
+import { assertServiceMetadata } from './service-metadata.mjs';
 import { parseManifest } from '@attson/plugin-sdk';
 import { signManifest, verifyManifestSignature } from '@attson/plugin-sdk/node';
 import { readArchive, writeArchive, MAX_PACKAGE_BYTES, safePath, assertPackageBudget } from './archive.mjs';
@@ -47,7 +48,7 @@ function assertBytes(file, bytes, target, version) {
   if (bytes.length < 1 || bytes.length > fileLimit(file)) throw new Error(`Payload size is invalid or too large: ${file}`);
   if (file.startsWith('native/')) {
     assertNativeTarget(bytes, target);
-    if (!bytes.includes(Buffer.from('com.attson.image')) || !bytes.includes(Buffer.from(version))) throw new Error('Native service identity or version mismatch');
+    assertServiceMetadata(bytes, { version, targetTriple: target.targetTriple });
   }
   if (file.startsWith('runtime/tesseract/bin/') || file.startsWith('runtime/gstreamer/plugins/') || file.startsWith('runtime/gstreamer/lib/')) assertNativeTarget(bytes, target);
   else if (!file.startsWith('native/') && isExecutable(bytes)) throw new Error(`Unexpected executable payload: ${file}`);

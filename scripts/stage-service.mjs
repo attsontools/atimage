@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { chmod, copyFile, mkdir } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertNativeTarget, boundedRead, resolveReleaseTarget } from './prepare-runtime.mjs';
+import { assertServiceMetadata } from './service-metadata.mjs';
 
 export function serviceBuildPlan({ root, targetTriple, release = false, env = process.env, homeDirectory = homedir() }) {
   const target = resolveReleaseTarget(targetTriple), extension = target.targetOs === 'windows' ? '.exe' : '';
@@ -23,7 +24,10 @@ export function serviceBuildPlan({ root, targetTriple, release = false, env = pr
 export async function stageService(options) {
   const plan = serviceBuildPlan(options);
   execFileSync('cargo', plan.args, { cwd: options.root, env: plan.env, stdio: 'inherit' });
-  assertNativeTarget(await boundedRead(plan.source, 128 * 1024 * 1024), resolveReleaseTarget(options.targetTriple));
+  const bytes = await boundedRead(plan.source, 128 * 1024 * 1024);
+  assertNativeTarget(bytes, resolveReleaseTarget(options.targetTriple));
+  const { version } = JSON.parse(await readFile(path.join(options.root, 'package.json'), 'utf8'));
+  assertServiceMetadata(bytes, { version, targetTriple: options.targetTriple });
   await mkdir(path.dirname(plan.destination), { recursive: true }); await copyFile(plan.source, plan.destination);
   if (!options.targetTriple.includes('windows')) await chmod(plan.destination, 0o755);
   return plan.destination;

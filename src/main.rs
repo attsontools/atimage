@@ -1,7 +1,10 @@
 use atimage::{parse_service_args, transport::ServiceError, ServiceServer};
 
+mod service_metadata;
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
+    std::hint::black_box(service_metadata::RECORD);
     if atimage::imaging::clipboard::run_x11_clipboard_owner_if_requested() {
         return;
     }

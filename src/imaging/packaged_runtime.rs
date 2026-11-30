@@ -24,6 +24,12 @@ struct Descriptor {
 }
 
 pub fn load_ocr_runtime(root: &Path) -> Result<OcrRuntime, ImageError> {
+    let policy: Value = serde_json::from_str(include_str!("../../runtime-manifest.json"))
+        .map_err(|_| unavailable())?;
+    load_ocr_runtime_with_policy(root, &policy)
+}
+
+fn load_ocr_runtime_with_policy(root: &Path, policy: &Value) -> Result<OcrRuntime, ImageError> {
     if fs::symlink_metadata(root)
         .map_err(|_| unavailable())?
         .file_type()
@@ -34,8 +40,6 @@ pub fn load_ocr_runtime(root: &Path) -> Result<OcrRuntime, ImageError> {
     let root = root.canonicalize().map_err(|_| unavailable())?;
     let bytes = read_bounded(&root.join("manifest.json"), MAX_DESCRIPTOR_BYTES)?;
     let descriptor: Descriptor = serde_json::from_slice(&bytes).map_err(|_| unavailable())?;
-    let policy: Value = serde_json::from_str(include_str!("../../runtime-manifest.json"))
-        .map_err(|_| unavailable())?;
     let target = current_target();
     if descriptor.schema_version != 1
         || descriptor.target != target
@@ -50,8 +54,32 @@ pub fn load_ocr_runtime(root: &Path) -> Result<OcrRuntime, ImageError> {
     {
         return Err(unavailable());
     }
-    let expected = expected_files(&policy)?;
+    let expected = expected_files(policy)?;
     if descriptor.files.keys().cloned().collect::<BTreeSet<_>>() != expected {
+        return Err(unavailable());
+    }
+    for language in strings(&policy["tessdata"]["languages"])? {
+        let pin = policy["tessdata"]["sha256"][language]
+            .as_str()
+            .ok_or_else(unavailable)?;
+        if descriptor
+            .files
+            .get(&format!("tesseract/tessdata/{language}.traineddata"))
+            .map(String::as_str)
+            != Some(pin)
+        {
+            return Err(unavailable());
+        }
+    }
+    let license_pin = policy["tessdata"]["licenseSha256"]
+        .as_str()
+        .ok_or_else(unavailable)?;
+    if descriptor
+        .files
+        .get("notices/tessdata-LICENSE")
+        .map(String::as_str)
+        != Some(license_pin)
+    {
         return Err(unavailable());
     }
     let mut actual = BTreeSet::new();
@@ -121,6 +149,10 @@ fn runtime_root_for_executable(executable: &Path) -> Option<PathBuf> {
         Some(parent.join("runtime")),
         parent.parent().map(|root| root.join("runtime")),
         parent.parent().map(|root| root.join("Resources/runtime")),
+        parent
+            .parent()
+            .filter(|_| parent.file_name().is_some_and(|name| name == "bin"))
+            .map(|root| root.join("lib/AT.Image/runtime")),
     ];
     candidates
         .into_iter()
@@ -247,9 +279,9 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::fs;
 
-    fn fixture() -> tempfile::TempDir {
+    fn fixture() -> (tempfile::TempDir, Value) {
         let root = tempfile::tempdir().unwrap();
-        let policy: Value =
+        let mut policy: Value =
             serde_json::from_str(include_str!("../../runtime-manifest.json")).unwrap();
         let mut files = serde_json::Map::new();
         let mut paths = vec![
@@ -301,7 +333,16 @@ mod tests {
             let destination = root.path().join(&path);
             fs::create_dir_all(destination.parent().unwrap()).unwrap();
             fs::write(destination, &bytes).unwrap();
-            files.insert(path, json!(hex::encode(Sha256::digest(bytes))));
+            let hash = hex::encode(Sha256::digest(bytes));
+            if let Some(language) = path
+                .strip_prefix("tesseract/tessdata/")
+                .and_then(|name| name.strip_suffix(".traineddata"))
+            {
+                policy["tessdata"]["sha256"][language] = json!(hash);
+            } else if path == "notices/tessdata-LICENSE" {
+                policy["tessdata"]["licenseSha256"] = json!(hash);
+            }
+            files.insert(path, json!(hash));
         }
         let mut descriptor = json!({"schemaVersion":1,"target":current_target(),"tesseract":policy["tesseract"],"tessdata":policy["tessdata"],"files":files});
         if cfg!(target_os = "linux") {
@@ -312,7 +353,7 @@ mod tests {
             serde_json::to_vec(&descriptor).unwrap(),
         )
         .unwrap();
-        root
+        (root, policy)
     }
     fn current_target() -> &'static str {
         if cfg!(target_os = "macos") {
@@ -340,6 +381,7 @@ mod tests {
                 "AT.Image.app/Contents/Resources/runtime",
             ),
             ("desktop/atimage-service.exe", "desktop/runtime"),
+            ("usr/bin/atimage-service", "usr/lib/AT.Image/runtime"),
         ] {
             let directory = tempfile::tempdir().unwrap();
             let root = directory.path().join(relative);
@@ -354,21 +396,21 @@ mod tests {
     }
     #[test]
     fn enables_ocr_only_from_a_complete_packaged_descriptor() {
-        let root = fixture();
-        assert!(load_ocr_runtime(root.path()).is_ok());
+        let (root, policy) = fixture();
+        assert!(load_ocr_runtime_with_policy(root.path(), &policy).is_ok());
         fs::write(
             root.path().join("tesseract/tessdata/eng.traineddata"),
             "tampered",
         )
         .unwrap();
-        let error = load_ocr_runtime(root.path()).unwrap_err();
+        let error = load_ocr_runtime_with_policy(root.path(), &policy).unwrap_err();
         assert_eq!(error.code, "IMAGE_OCR_RUNTIME_INVALID");
         assert!(!error.message.contains(root.path().to_str().unwrap()));
     }
     #[test]
     fn rejects_wrong_target_version_extra_files_and_unbounded_descriptors() {
         for change in ["target", "version", "extra", "oversized"] {
-            let root = fixture();
+            let (root, policy) = fixture();
             let mut value: Value =
                 serde_json::from_slice(&fs::read(root.path().join("manifest.json")).unwrap())
                     .unwrap();
@@ -389,16 +431,58 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(load_ocr_runtime(root.path()).is_err(), "{change}");
+            assert!(
+                load_ocr_runtime_with_policy(root.path(), &policy).is_err(),
+                "{change}"
+            );
         }
     }
     #[cfg(unix)]
     #[test]
     fn rejects_runtime_symlinks_even_if_they_point_inside_the_runtime_root() {
-        let root = fixture();
+        let (root, policy) = fixture();
         let data = root.path().join("tesseract/tessdata/eng.traineddata");
         fs::rename(&data, root.path().join("model")).unwrap();
         std::os::unix::fs::symlink(root.path().join("model"), data).unwrap();
+        assert!(load_ocr_runtime_with_policy(root.path(), &policy).is_err());
+    }
+    #[test]
+    fn rejects_rehashed_models_and_licenses_with_matching_descriptor_hashes() {
+        for relative in [
+            "tesseract/tessdata/eng.traineddata",
+            "notices/tessdata-LICENSE",
+        ] {
+            let (root, policy) = fixture();
+            assert!(load_ocr_runtime_with_policy(root.path(), &policy).is_ok());
+            let bytes = b"modified source payload";
+            fs::write(root.path().join(relative), bytes).unwrap();
+            let mut descriptor: Value =
+                serde_json::from_slice(&fs::read(root.path().join("manifest.json")).unwrap())
+                    .unwrap();
+            descriptor["files"][relative] = json!(hex::encode(Sha256::digest(bytes)));
+            fs::write(
+                root.path().join("manifest.json"),
+                serde_json::to_vec(&descriptor).unwrap(),
+            )
+            .unwrap();
+            let error = load_ocr_runtime_with_policy(root.path(), &policy).unwrap_err();
+            assert_eq!(error.code, "IMAGE_OCR_RUNTIME_INVALID");
+            assert!(!error.message.contains(root.path().to_str().unwrap()));
+        }
+    }
+    #[test]
+    fn public_loader_binds_payload_hashes_to_compiled_source_pins() {
+        let (root, _) = fixture();
+        let policy: Value =
+            serde_json::from_str(include_str!("../../runtime-manifest.json")).unwrap();
+        let mut descriptor: Value =
+            serde_json::from_slice(&fs::read(root.path().join("manifest.json")).unwrap()).unwrap();
+        descriptor["tessdata"] = policy["tessdata"].clone();
+        fs::write(
+            root.path().join("manifest.json"),
+            serde_json::to_vec(&descriptor).unwrap(),
+        )
+        .unwrap();
         assert!(load_ocr_runtime(root.path()).is_err());
     }
 }

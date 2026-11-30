@@ -3,18 +3,35 @@ import { createHash, generateKeyPairSync } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { signManifest } from '@attson/plugin-sdk/node';
 import { buildTestPackage, createPluginManifest, loadPublisherSigningConfig, localTestSigningKey, requiredPayloadPaths, resolveReleaseTarget, verifyPluginPackage, pluginPackageFileName } from '../scripts/package-plugin.mjs';
 import { readArchive, writeArchive } from '../scripts/archive.mjs';
 import { createRuntimeDescriptor, runtimePayloadPaths } from '../scripts/prepare-runtime.mjs';
 
+vi.mock('../scripts/runtime-policy.mjs', async importOriginal => {
+  const { runtimePolicy } = await importOriginal();
+  const { createHash } = await import('node:crypto');
+  const policy = structuredClone(runtimePolicy);
+  const fixtureHash = file => createHash('sha256').update(`fixture:${file}`).digest('hex');
+  for (const language of policy.tessdata.languages) policy.tessdata.sha256[language] = fixtureHash(`tesseract/tessdata/${language}.traineddata`);
+  policy.tessdata.licenseSha256 = fixtureHash('notices/tessdata-LICENSE');
+  return { runtimePolicy: policy };
+});
+
 const roots = [];
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex');
+function serviceBinary(overrides = {}) {
+  const binary = Buffer.alloc(128); binary.writeUInt32LE(0xfeedfacf); binary.writeUInt32LE(0x100000c, 4);
+  binary.write('unrelated dependency 1.0.0', 32);
+  const metadata = Buffer.from(JSON.stringify({ schemaVersion: 1, appId: 'com.attson.image', service: 'atimage-service', version: '0.1.0-alpha.0', target: 'aarch64-apple-darwin', ...overrides }));
+  const length = Buffer.alloc(4); length.writeUInt32LE(metadata.length);
+  return Buffer.concat([binary, Buffer.from('\0ATIMAGE_SERVICE_METADATA_V1\0'), length, metadata, Buffer.from('\0ATIMAGE_SERVICE_METADATA_END\0')]);
+}
 export async function fixture() {
   const root = await mkdtemp(path.join(tmpdir(), 'atimage-package-')); roots.push(root);
   const target = resolveReleaseTarget('aarch64-apple-darwin');
-  const binary = Buffer.alloc(128); binary.writeUInt32LE(0xfeedfacf); binary.writeUInt32LE(0x100000c, 4); binary.write('com.attson.image 0.1.0-alpha.0', 32);
+  const binary = serviceBinary();
   for (const page of ['index', 'capture', 'recording', 'pin']) {
     await mkdir(path.join(root, 'dist-plugin'), { recursive: true });
     await writeFile(path.join(root, 'dist-plugin', `${page}.html`), `<main>${page}</main>`);
@@ -43,6 +60,29 @@ async function resign(entries, change) {
 }
 
 describe('signed Image packages', () => {
+  it.each(['0.1.0', '1.0.0'])('rejects a stale service when requested version %s occurs elsewhere in its bytes', async version => {
+    const { root, target } = await fixture();
+    await expect(buildTestPackage({ root, version, targetTriple: target.targetTriple })).rejects.toThrow(/service.*metadata|service.*version/i);
+  });
+  it.each([
+    ['app identity', { appId: 'com.attson.other' }],
+    ['service identity', { service: 'other-service' }],
+    ['target', { target: 'x86_64-apple-darwin' }]
+  ])('rejects re-signed service metadata with the wrong %s', async (_label, override) => {
+    const { root, target } = await fixture(); const { output } = await buildTestPackage({ root, version: '0.1.0-alpha.0', targetTriple: target.targetTriple });
+    const entries = readArchive(await readFile(output)); entries.set('native/atimage-service', serviceBinary(override));
+    await resign(entries, manifest => {
+      manifest.files['native/atimage-service'] = hash(entries.get('native/atimage-service'));
+      manifest.nativeService.sha256 = manifest.files['native/atimage-service'];
+    });
+    await writeFile(output, writeArchive(entries));
+    await expect(verifyPluginPackage(output, localTestSigningKey().publicKey, options(target))).rejects.toThrow(/service.*(?:metadata|identity)/i);
+  });
+  it('rejects multiple service metadata records despite matching byte substrings', async () => {
+    const { root, target } = await fixture();
+    await writeFile(path.join(root, 'src-tauri/binaries/atimage-service-aarch64-apple-darwin'), Buffer.concat([serviceBinary(), serviceBinary()]));
+    await expect(buildTestPackage({ root, version: '0.1.0-alpha.0', targetTriple: target.targetTriple })).rejects.toThrow(/service.*metadata/i);
+  });
   it('rejects unsafe or malformed version names before constructing an output path', () => {
     const target = resolveReleaseTarget('aarch64-apple-darwin');
     for (const version of ['../LICENSE', '0.1', '01.0.0', '0.1.0/other']) expect(() => pluginPackageFileName(version, target)).toThrow(/SemVer|version/i);
@@ -88,6 +128,26 @@ describe('signed Image packages', () => {
     const { root, target } = await fixture(); const { output } = await buildTestPackage({ root, version: '0.1.0-alpha.0', targetTriple: target.targetTriple });
     const entries = readArchive(await readFile(output)); entries.set(entry, Buffer.from('tampered')); await writeFile(output, writeArchive(entries));
     await expect(verifyPluginPackage(output, localTestSigningKey().publicKey, options(target))).rejects.toThrow(/hash/);
+  });
+  it.each(['tesseract/tessdata/eng.traineddata', 'notices/tessdata-LICENSE'])('rejects rehashed pinned payload %s before packaging', async file => {
+    const { root, target, directory } = await fixture();
+    const modified = Buffer.from('modified source payload'); await writeFile(path.join(directory, file), modified);
+    const descriptor = JSON.parse(await readFile(path.join(directory, 'manifest.json'), 'utf8'));
+    descriptor.files[file] = hash(modified); await writeFile(path.join(directory, 'manifest.json'), JSON.stringify(descriptor));
+    await expect(buildTestPackage({ root, version: '0.1.0-alpha.0', targetTriple: target.targetTriple })).rejects.toThrow(/pinned/);
+  });
+  it.each(['tesseract/tessdata/eng.traineddata', 'notices/tessdata-LICENSE'])('rejects rehashed pinned payload %s under a valid new package signature', async file => {
+    const { root, target } = await fixture(); const { output } = await buildTestPackage({ root, version: '0.1.0-alpha.0', targetTriple: target.targetTriple });
+    const entries = readArchive(await readFile(output)), modified = Buffer.from('modified source payload');
+    entries.set(`runtime/${file}`, modified);
+    const descriptor = JSON.parse(entries.get('runtime/manifest.json').toString()); descriptor.files[file] = hash(modified);
+    entries.set('runtime/manifest.json', Buffer.from(JSON.stringify(descriptor)));
+    await resign(entries, manifest => {
+      manifest.files[`runtime/${file}`] = hash(modified);
+      manifest.files['runtime/manifest.json'] = hash(entries.get('runtime/manifest.json'));
+    });
+    await writeFile(output, writeArchive(entries));
+    await expect(verifyPluginPackage(output, localTestSigningKey().publicKey, options(target))).rejects.toThrow(/pinned/);
   });
   it('rejects executable additions even when signed under a UI asset path', async () => {
     const { root, target } = await fixture(); const { output } = await buildTestPackage({ root, version: '0.1.0-alpha.0', targetTriple: target.targetTriple });

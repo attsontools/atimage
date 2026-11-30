@@ -3,8 +3,9 @@ import { createHash } from 'node:crypto';
 import { chmod, cp, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { runtimePolicy } from './runtime-policy.mjs';
 
-export const runtimePolicy = JSON.parse(await readFile(new URL('../runtime-manifest.json', import.meta.url), 'utf8'));
+export { runtimePolicy } from './runtime-policy.mjs';
 export const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
 export function resolveReleaseTarget(targetTriple) {
   const target = runtimePolicy.targets[targetTriple];
@@ -43,6 +44,10 @@ export function validateRuntimeDescriptor(descriptor, target) {
   if (JSON.stringify(metadata) !== JSON.stringify(expected)) throw new Error('Runtime target, version, or pinned metadata mismatch');
   if (!files || JSON.stringify(Object.keys(files).sort()) !== JSON.stringify(runtimePayloadPaths(target))
     || Object.values(files).some(hash => typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash))) throw new Error('Runtime files must match the exact bounded manifest');
+  for (const language of runtimePolicy.tessdata.languages) {
+    if (files[`tesseract/tessdata/${language}.traineddata`] !== runtimePolicy.tessdata.sha256[language]) throw new Error('Tessdata payload digest differs from the pinned source');
+  }
+  if (files['notices/tessdata-LICENSE'] !== runtimePolicy.tessdata.licenseSha256) throw new Error('Tessdata license payload digest differs from the pinned source');
 }
 export function assertNativeTarget(bytes, target) {
   let valid = false;
@@ -148,6 +153,12 @@ function assertStaticTesseract(source, target) {
     if ([...deps.matchAll(/^\s+([^\s]+\.dll)\s*$/gim)].some(match => !/^(api-ms-win-.*|kernel32|user32|advapi32|shell32|ole32|oleaut32|ws2_32|bcrypt|crypt32|secur32|ntdll|ucrtbase)\.dll$/i.test(match[1]))) throw new Error('Tesseract must use static third-party dependencies');
   }
 }
+export async function stageRuntimeLibrary(source, destination, target) {
+  const bytes = await boundedRead(await realpath(source), 32 * 1024 * 1024);
+  assertNativeTarget(bytes, target);
+  await mkdir(path.dirname(destination), { recursive: true });
+  await writeFile(destination, bytes);
+}
 async function stageGStreamer(stage, target, env, copy) {
   if (!env.ATIMAGE_GST_INSPECT_PATH) throw new Error('Explicit ATIMAGE_GST_INSPECT_PATH is required on Linux');
   const inspect = await realpath(env.ATIMAGE_GST_INSPECT_PATH), config = runtimePolicy.gstreamer;
@@ -168,7 +179,7 @@ async function stageGStreamer(stage, target, env, copy) {
     run('patchelf', ['--set-rpath', '$ORIGIN/../lib', path.join(stage, `gstreamer/plugins/${name}`)]);
   }
   if (JSON.stringify([...libraries.keys()].sort()) !== JSON.stringify(config.libraries)) throw new Error('GStreamer exact library set mismatch');
-  for (const [name, source] of libraries) await copy(source, `gstreamer/lib/${name}`);
+  for (const [name, source] of libraries) await stageRuntimeLibrary(source, path.join(stage, `gstreamer/lib/${name}`), target);
   await writeFile(path.join(stage, 'gstreamer/VERSION'), '1.24\n');
   for (const [source, destination] of [
     ['/usr/share/common-licenses/LGPL-2.1', 'GStreamer-LGPL-2.1.txt'],

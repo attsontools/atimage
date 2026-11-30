@@ -48,7 +48,12 @@ export function readArchive(buffer, { fileLimit = () => MAX_FILE_BYTES } = {}) {
   const entries = new Map();
   for (const record of records) {
     const compressed = buffer.subarray(record.start, record.start + record.compressed);
-    const content = record.method === 0 ? compressed : inflateRawSync(compressed, { maxOutputLength: Math.max(record.size, 1) });
+    let content = compressed;
+    if (record.method === 8) {
+      const result = inflateRawSync(compressed, { info: true, maxOutputLength: Math.max(record.size, 1) });
+      if (result.engine.bytesWritten !== compressed.length) throw new Error('Trailing bytes in compressed DEFLATE entry');
+      content = result.buffer;
+    }
     if (content.length !== record.size || crc32(content) !== record.crc) throw new Error('ZIP size or checksum mismatch');
     entries.set(record.name, content);
   }
