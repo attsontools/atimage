@@ -42,6 +42,8 @@ function onKeydown(event: KeyboardEvent) {
 }
 
 async function close() {
+  disposed = true;
+  resizeRevision++;
   resource.clear();
   resourceId.value = ''; resourceUrl.value = '';
   try {
@@ -89,14 +91,14 @@ function startDrag(event: MouseEvent) {
 
 onMounted(() => {
   removeEvents = host.onEvent((event) => {
-    if (event.type === 'image.resource.release' && event.resourceId === resourceId.value) {
-      resource.release(resourceId.value);
-      void close();
+    if (event.type === 'image.resource.release' && typeof event.resourceId === 'string') {
+      resource.release(event.resourceId);
+      if (event.resourceId === resourceId.value) void close();
       return;
     }
     if (event.type !== 'image.pin.activated') return;
     if (disposed || typeof event.resourceId !== 'string' || typeof event.resourceUrl !== 'string') return;
-    resource.replace({ resourceId: event.resourceId, resourceUrl: event.resourceUrl });
+    if (!resource.replace({ resourceId: event.resourceId, resourceUrl: event.resourceUrl })) return;
     resourceId.value = event.resourceId;
     resourceUrl.value = event.resourceUrl;
   });

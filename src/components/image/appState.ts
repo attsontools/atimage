@@ -24,6 +24,30 @@ const pendingAnnotate = ref<ImageResourceReference | null>(null);
 const requestedTab = ref<string | null>(null);
 const requestedCaptureMode = ref<CaptureModeRequest | null>(null);
 const pendingRecordingResult = ref<RecordingResult | null>(null);
+const recordingRetains = new Map<string, { count: number; discard?: () => void }>();
+
+export function retainRecordingResource(resourceId: string) {
+  const retained = recordingRetains.get(resourceId) ?? { count: 0 };
+  retained.count++;
+  recordingRetains.set(resourceId, retained);
+  return () => {
+    if (--retained.count !== 0) return;
+    recordingRetains.delete(resourceId);
+    retained.discard?.();
+  };
+}
+
+export function discardRecordingResource(resourceId: string, discard: () => void) {
+  const retained = recordingRetains.get(resourceId);
+  if (retained) retained.discard = discard;
+  else discard();
+}
+
+function clearPendingRecording() {
+  const url = pendingRecordingResult.value?.resourceUrl;
+  if (url?.startsWith('blob:')) URL.revokeObjectURL(url);
+  pendingRecordingResult.value = null;
+}
 
 export function publishAnnotateImage(resource: ImageResourceReference) {
   pendingAnnotate.value = resource;
@@ -38,12 +62,14 @@ export function requestCaptureMode(mode: CaptureMode, toggle = false) {
 }
 
 export function publishRecordingResult(result: RecordingResult, onlyIfEmpty = false) {
-  if (onlyIfEmpty && pendingRecordingResult.value) return;
+  if (onlyIfEmpty && pendingRecordingResult.value) return false;
+  if (pendingRecordingResult.value?.resourceUrl !== result.resourceUrl) clearPendingRecording();
   pendingRecordingResult.value = result;
+  return true;
 }
 
 export function releaseImageResource(resourceId: string) {
-  if (pendingRecordingResult.value?.resourceId === resourceId) pendingRecordingResult.value = null;
+  if (pendingRecordingResult.value?.resourceId === resourceId) clearPendingRecording();
   if (pendingAnnotate.value?.resourceId === resourceId) pendingAnnotate.value = null;
 }
 

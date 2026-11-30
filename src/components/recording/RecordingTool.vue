@@ -13,7 +13,7 @@ import {
 import SystemShortcutNotice from '../ui/SystemShortcutNotice.vue';
 import SystemShortcutSetup from '../ui/SystemShortcutSetup.vue';
 import { formatShortcutForDisplay, keyEventToShortcut } from '../image/shortcut';
-import { publishRecordingResult, usePendingRecordingResult, type RecordingResult } from '../image/appState';
+import { discardRecordingResource, publishRecordingResult, retainRecordingResource, usePendingRecordingResult, type RecordingResult } from '../image/appState';
 import { createResourceSlot } from '../../frontend/uiLifecycle';
 import {
   buildRecordingFileName,
@@ -279,7 +279,7 @@ async function startRecording() {
 }
 
 async function applyOverlayResult(result: RecordingResult) {
-  if (disposing) return;
+  if (disposing || previewResource.isReleased(result.resourceId)) return;
   if (recordingResourceId.value !== result.resourceId) savedName.value = '';
   if (recordingResourceId.value && recordingResourceId.value !== result.resourceId) discardCachedRecording();
   previewResource.replace(result);
@@ -300,6 +300,8 @@ function drainOverlayResult() {
 async function saveCompletedRecording() {
   const selectedProfile = activeProfile.value;
   if (!selectedProfile || !recordingResourceId.value || saving.value) return;
+  const resourceId = recordingResourceId.value;
+  const release = retainRecordingResource(resourceId);
   saving.value = true;
   try {
     const fileName = buildRecordingFileName(new Date(), selectedProfile.extension);
@@ -307,15 +309,18 @@ async function saveCompletedRecording() {
     if (!target) return;
 
     const saved = await host.request<{ name: string; byteLength: number }>('image.recording.save', {
-      resourceId: recordingResourceId.value,
+      resourceId,
       outputToken: target.token
     });
-    savedName.value = saved.name;
-    bytesWritten.value = saved.byteLength;
-    message.success('录屏已保存');
+    if (!disposing && recordingResourceId.value === resourceId) {
+      savedName.value = saved.name;
+      bytesWritten.value = saved.byteLength;
+    }
+    if (!disposing) message.success('录屏已保存');
   } catch (error) {
-    message.error(String(error));
+    if (!disposing) message.error(String(error));
   } finally {
+    release();
     saving.value = false;
   }
 }
@@ -333,7 +338,9 @@ function discardCachedRecording() {
   previewReady.value = false;
   previewPlaying.value = false;
   previewError.value = '';
-  if (resourceId) void host.request('image.recording.discard', { resourceId }).catch(() => {});
+  if (resourceId) discardRecordingResource(resourceId, () => {
+    void host.request('image.recording.discard', { resourceId }).catch(() => {});
+  });
 }
 
 async function pauseRecording() {
@@ -399,12 +406,17 @@ onBeforeUnmount(() => {
   disposing = true;
   removeHostEvents?.();
   removeHostEvents = null;
-  if (recordingResourceId.value) publishRecordingResult({
-    resourceId: recordingResourceId.value, resourceUrl: previewUrl.value,
-    name: savedName.value || `recording.${activeProfile.value?.extension ?? 'webm'}`,
-    extension: activeProfile.value?.extension ?? 'webm', size: bytesWritten.value,
-    sourceLabel: sourceLabel.value, elapsedMs: elapsedMs.value
-  }, true);
+  if (recordingResourceId.value) {
+    const retained = publishRecordingResult({
+      resourceId: recordingResourceId.value, resourceUrl: previewUrl.value,
+      name: savedName.value || `recording.${activeProfile.value?.extension ?? 'webm'}`,
+      extension: activeProfile.value?.extension ?? 'webm', size: bytesWritten.value,
+      sourceLabel: sourceLabel.value, elapsedMs: elapsedMs.value
+    }, true);
+    if (retained || pendingRecordingResult.pending.value?.resourceUrl === previewResource.current?.resourceUrl) {
+      previewResource.detach();
+    }
+  }
   previewResource.clear();
 });
 </script>

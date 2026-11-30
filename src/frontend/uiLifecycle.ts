@@ -19,6 +19,7 @@ export async function prepareCaptureEntry<T extends ResourceReference>(
 
 export function createResourceSlot(revoke = (url: string) => URL.revokeObjectURL(url)) {
   let current: ResourceReference | null = null;
+  const released = new Set<string>();
   function clear() {
     if (current?.resourceUrl.startsWith('blob:')) revoke(current.resourceUrl);
     current = null;
@@ -26,10 +27,14 @@ export function createResourceSlot(revoke = (url: string) => URL.revokeObjectURL
   return {
     get current() { return current; },
     replace(resource: ResourceReference) {
+      if (released.has(resource.resourceId)) return false;
       if (current?.resourceUrl !== resource.resourceUrl) clear();
       current = resource;
+      return true;
     },
-    release(id: string) { if (current?.resourceId === id) clear(); },
+    release(id: string) { released.add(id); if (current?.resourceId === id) clear(); },
+    isReleased(id: string) { return released.has(id); },
+    detach() { const resource = current; current = null; return resource; },
     clear
   };
 }

@@ -201,22 +201,34 @@ const mosaicBlockSize = ref(14);
 let sourceCanvas: HTMLCanvasElement | null = null;
 let sourceCtx: CanvasRenderingContext2D | null = null;
 let currentMosaicShape: Shape | null = null;
+let sourceSamplerGeneration = 0;
+
+function invalidateSourceSampler() {
+  sourceSamplerGeneration++;
+  sourceCanvas = null;
+  sourceCtx = null;
+}
+
+watch(bgSrc, invalidateSourceSampler, { flush: 'sync' });
 
 async function ensureSourceSampler(): Promise<CanvasRenderingContext2D | null> {
   if (sourceCtx) return sourceCtx;
   if (!bgSrc.value) return null;
+  const sourceUrl = bgSrc.value;
+  const generation = sourceSamplerGeneration;
   const img = new Image();
   img.crossOrigin = 'anonymous';
   try {
     await new Promise<void>((resolve, reject) => {
       img.onload = () => resolve();
       img.onerror = () => reject(new Error('source image load failed'));
-      img.src = bgSrc.value;
+      img.src = sourceUrl;
     });
   } catch (err) {
     console.warn('[capture] source sampler load failed', err);
     return null;
   }
+  if (componentDisposed || generation !== sourceSamplerGeneration || bgSrc.value !== sourceUrl) return null;
   sourceCanvas = document.createElement('canvas');
   sourceCanvas.width = img.naturalWidth;
   sourceCanvas.height = img.naturalHeight;
@@ -228,8 +240,9 @@ async function ensureSourceSampler(): Promise<CanvasRenderingContext2D | null> {
 }
 
 async function sampleMosaicBlock(canvasX: number, canvasY: number): Promise<MosaicBlock | null> {
+  const generation = sourceSamplerGeneration;
   const ctx = await ensureSourceSampler();
-  if (!ctx || !selection.value) return null;
+  if (!ctx || !selection.value || componentDisposed || generation !== sourceSamplerGeneration) return null;
   const s = scale.value;
   const size = mosaicBlockSize.value;
   const sourceX = Math.round(selection.value.x * s + canvasX);
@@ -293,6 +306,9 @@ const elapsedMs = ref(0);
 
 let nativeSessionId = '';
 let displayStream: MediaStream | null = null;
+let webSourceGeneration = 0;
+let webSourceAbort: AbortController | null = null;
+let removeDisplayEnded: (() => void) | null = null;
 let microphoneStream: MediaStream | null = null;
 let recordingStream: MediaStream | null = null;
 let audioContext: AudioContext | null = null;
@@ -1052,6 +1068,11 @@ function stopCropLoop() {
 }
 
 function stopWebStreams() {
+  webSourceGeneration++;
+  removeDisplayEnded?.();
+  removeDisplayEnded = null;
+  webSourceAbort?.abort();
+  webSourceAbort = null;
   stopCropLoop();
   displayStream?.getTracks().forEach((track) => track.stop());
   microphoneStream?.getTracks().forEach((track) => track.stop());
@@ -1071,11 +1092,16 @@ async function cancelFileSession() {
   await current?.cancel();
 }
 
-async function composeRecordingStream(videoTrack: MediaStreamTrack): Promise<MediaStream> {
+async function composeRecordingStream(videoTrack: MediaStreamTrack, generation: number): Promise<MediaStream> {
   const audioTracks = [...(displayStream?.getAudioTracks() ?? [])];
   if (recordingOptions.value.microphone) {
-    microphoneStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    audioTracks.push(...microphoneStream.getAudioTracks());
+    const microphone = await navigator.mediaDevices.getUserMedia({ audio: true });
+    if (generation !== webSourceGeneration || componentDisposed) {
+      microphone.getTracks().forEach((track) => track.stop());
+      throw new Error('录制来源已结束，请重新选择');
+    }
+    microphoneStream = microphone;
+    audioTracks.push(...microphone.getAudioTracks());
   }
   if (audioTracks.length <= 1) return new MediaStream([videoTrack, ...audioTracks]);
 
@@ -1087,17 +1113,58 @@ async function composeRecordingStream(videoTrack: MediaStreamTrack): Promise<Med
   return new MediaStream([videoTrack, ...destination.stream.getAudioTracks()]);
 }
 
+async function awaitWebSource<T>(pending: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) throw new Error('录制来源已结束，请重新选择');
+  let onAbort!: () => void;
+  const interrupted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(new Error('录制来源已结束，请重新选择'));
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([pending, interrupted]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
+}
+
 async function prepareWebSource() {
+  stopWebStreams();
+  const generation = webSourceGeneration;
+  const controller = new AbortController();
+  webSourceAbort = controller;
   const video = {
     frameRate: { ideal: recordingOptions.value.frameRate, max: recordingOptions.value.frameRate },
     displaySurface: recordingSource.value === 'window' ? 'window' : 'monitor'
   } as MediaTrackConstraints;
-  displayStream = await navigator.mediaDevices.getDisplayMedia({
+  const picking = navigator.mediaDevices.getDisplayMedia({
     video,
     audio: recordingOptions.value.systemAudio
   });
-  const track = displayStream.getVideoTracks()[0];
+  void picking.then((stream) => {
+    if (controller.signal.aborted || generation !== webSourceGeneration || componentDisposed) {
+      stream.getTracks().forEach((track) => track.stop());
+    }
+  }, () => {});
+  const stream = await awaitWebSource(picking, controller.signal);
+  if (controller.signal.aborted || generation !== webSourceGeneration || componentDisposed) throw new Error('录制来源已结束，请重新选择');
+  displayStream = stream;
+  const track = stream.getVideoTracks()[0];
   if (!track) throw new Error('系统没有返回可录制的视频轨道');
+  const onEnded = () => {
+    if (generation !== webSourceGeneration || displayStream !== stream || componentDisposed) return;
+    if (recordingState.value === 'recording' || recordingState.value === 'paused') {
+      void stopRecording();
+      return;
+    }
+    if (recordingState.value === 'stopping') return;
+    recordingError.value = '录制来源已结束，请重新选择';
+    recordingState.value = 'error';
+    bgSrc.value = screenshotBgSrc.value;
+    void cleanupRecordingSource();
+  };
+  track.addEventListener('ended', onEnded, { once: true });
+  removeDisplayEnded = () => track.removeEventListener('ended', onEnded);
+  if (track.readyState === 'ended') { onEnded(); throw new Error('录制来源已结束，请重新选择'); }
   const displaySurface = track.getSettings().displaySurface;
   if (recordingSource.value === 'window' && displaySurface && displaySurface !== 'window') {
     stopWebStreams();
@@ -1108,26 +1175,23 @@ async function prepareWebSource() {
     throw new Error('请选择一个显示器作为全屏录制来源');
   }
 
-  sourceVideo = document.createElement('video');
-  sourceVideo.muted = true;
-  sourceVideo.playsInline = true;
-  sourceVideo.srcObject = displayStream;
-  await sourceVideo.play();
-  if (!sourceVideo.videoWidth || !sourceVideo.videoHeight) {
-    await new Promise<void>((resolve) => {
-      sourceVideo?.addEventListener('loadedmetadata', () => resolve(), { once: true });
-    });
+  const source = document.createElement('video');
+  sourceVideo = source;
+  source.muted = true;
+  source.playsInline = true;
+  source.srcObject = stream;
+  await awaitWebSource(source.play(), controller.signal);
+  if (!source.videoWidth || !source.videoHeight) {
+    await awaitWebSource(new Promise<void>((resolve) => {
+      source.addEventListener('loadedmetadata', () => resolve(), { once: true });
+    }), controller.signal);
   }
-  sourceW.value = sourceVideo.videoWidth;
-  sourceH.value = sourceVideo.videoHeight;
+  if (generation !== webSourceGeneration || controller.signal.aborted || componentDisposed) throw new Error('录制来源已结束，请重新选择');
+  sourceW.value = source.videoWidth;
+  sourceH.value = source.videoHeight;
   sourceLabel.value = track.label || '共享画面';
 
   if (recordingSource.value !== 'region') updateWebPreview();
-  track.addEventListener('ended', () => {
-    if (recordingState.value === 'recording' || recordingState.value === 'paused') {
-      void stopRecording();
-    }
-  }, { once: true });
 }
 
 function updateWebPreview() {
@@ -1168,7 +1232,10 @@ async function prepareSource(preserveSelection = false): Promise<boolean> {
       sourceLabel.value = prepared.sourceLabel;
       sourceW.value = prepared.sourceWidth;
       sourceH.value = prepared.sourceHeight;
-      nativePreviewResource.replace(prepared.preview);
+      if (!nativePreviewResource.replace(prepared.preview)) {
+        await cleanupRecordingSource();
+        return false;
+      }
       if (recordingSource.value !== 'region') {
         bgSrc.value = prepared.preview.resourceUrl;
       }
@@ -1244,7 +1311,9 @@ function drawCropFrame(region: CaptureRegion) {
 }
 
 async function startWebRecording(region: CaptureRegion) {
-  if (!sourceVideo || !displayStream) throw new Error('录制来源已经失效，请重新选择');
+  const generation = webSourceGeneration;
+  const displayTrack = displayStream?.getVideoTracks()[0];
+  if (!sourceVideo || !displayStream || !displayTrack || displayTrack.readyState !== 'live') throw new Error('录制来源已经失效，请重新选择');
   recordingProfile = selectRecordingProfile((mimeType) => MediaRecorder.isTypeSupported(mimeType));
   if (!recordingProfile) throw new Error('当前系统不支持可用的录屏编码格式');
 
@@ -1256,11 +1325,17 @@ async function startWebRecording(region: CaptureRegion) {
   const canvasStream = cropCanvas.captureStream(recordingOptions.value.frameRate);
   const videoTrack = canvasStream.getVideoTracks()[0];
   if (!videoTrack) throw new Error('无法创建区域录制轨道');
-  recordingStream = await composeRecordingStream(videoTrack);
+  recordingStream = canvasStream;
+  const stream = await composeRecordingStream(videoTrack, generation);
+  if (generation !== webSourceGeneration || componentDisposed || displayTrack.readyState !== 'live') {
+    stream.getTracks().forEach((track) => track.stop());
+    throw new Error('录制来源已经失效，请重新选择');
+  }
+  recordingStream = stream;
   const upload = createRecordingUpload(host, recordingProfile);
   fileUpload = upload;
   await upload.begin();
-  if (componentDisposed) { await upload.cancel(); return; }
+  if (componentDisposed || generation !== webSourceGeneration || displayTrack.readyState !== 'live') { await upload.cancel(); return; }
   writeError = null;
   discardWebRecording = false;
   recorder = new MediaRecorder(recordingStream, {
@@ -1302,16 +1377,17 @@ async function finishWebRecording(upload: ReturnType<typeof createRecordingUploa
   let saved: RecordingSaved;
   try {
     saved = await upload.finish<RecordingSaved>();
-    if (fileUpload === upload) fileUpload = null;
   } catch (error) {
+    if (componentDisposed || discardWebRecording || fileUpload !== upload) return;
     recordingError.value = String(error);
     recordingState.value = 'error';
     return;
   }
-  if (componentDisposed || discardWebRecording) {
+  if (componentDisposed || discardWebRecording || fileUpload !== upload) {
     await host.request('image.recording.discard', { resourceId: saved.resourceId }).catch(() => {});
     return;
   }
+  fileUpload = null;
   recordingState.value = 'completed';
   try {
     await presentRecording(saved, recordingProfile?.extension ?? 'webm');
@@ -1372,10 +1448,11 @@ async function startRecording() {
     } else {
       await startWebRecording(region);
     }
-    if (componentDisposed || token !== countdownToken) { await cleanupRecordingSource(); return; }
+    if (componentDisposed || token !== countdownToken) return;
     setRecordingState('countdown-finished');
     startClock();
   } catch (error) {
+    if (componentDisposed || token !== countdownToken) return;
     recordingError.value = String(error);
     await cleanupRecordingSource();
     recordingState.value = 'error';
@@ -1648,22 +1725,21 @@ watch(recordingState, (state, previous) => {
 });
 
 async function applyInitPayload(payload: InitPayload) {
-  if (componentDisposed || !payload.resourceId) return;
+  if (componentDisposed || !payload.resourceId || screenshotResource.isReleased(payload.resourceId)) return;
   if (payload.resourceId === currentInitRequestId) {
     if (screenshotResource.current?.resourceUrl !== payload.resourceUrl) {
-      screenshotResource.replace(payload);
+      if (!screenshotResource.replace(payload)) return;
       screenshotBgSrc.value = payload.resourceUrl;
       if (!nativeSessionId) bgSrc.value = payload.resourceUrl;
-      sourceCtx = null; sourceCanvas = null;
+      invalidateSourceSampler();
     }
     return;
   }
   currentInitRequestId = payload.resourceId;
   const revision = ++initRevision;
   await cleanupRecordingSource();
-  if (componentDisposed || revision !== initRevision) return;
-  screenshotResource.replace(payload);
-  sourceCtx = null; sourceCanvas = null;
+  if (componentDisposed || revision !== initRevision || !screenshotResource.replace(payload)) return;
+  invalidateSourceSampler();
   screenshotBgSrc.value = payload.resourceUrl;
   bgSrc.value = screenshotBgSrc.value;
   const reportedUsableHeight = Number.isFinite(payload.usableHeight)
@@ -1674,6 +1750,7 @@ async function applyInitPayload(payload: InitPayload) {
     : 1;
   coversSystemUi.value = payload.coversSystemUi === true;
   await nextTick();
+  if (componentDisposed || revision !== initRevision || screenshotResource.isReleased(payload.resourceId)) return;
   updateViewportMetrics();
   scale.value = payload.scaleFactor;
   windowList.value = payload.windows ?? [];
@@ -1736,11 +1813,12 @@ onMounted(async () => {
         if (!nativeCapabilities.value.microphoneSupported) recordingOptions.value.microphone = false;
       }
     } else if (event.type === 'image.resource.release' && typeof event.resourceId === 'string') {
+      if (currentInitRequestId === event.resourceId) initRevision++;
       const releasedUrl = [screenshotResource.current, nativePreviewResource.current].find((resource) => resource?.resourceId === event.resourceId)?.resourceUrl;
       screenshotResource.release(event.resourceId);
       nativePreviewResource.release(event.resourceId);
       if (!screenshotResource.current) screenshotBgSrc.value = '';
-      if (releasedUrl === bgSrc.value) { bgSrc.value = ''; sourceCtx = null; sourceCanvas = null; }
+      if (releasedUrl === bgSrc.value) { bgSrc.value = ''; invalidateSourceSampler(); }
     } else if (event.type === 'image.recording.toggle') {
       handleRecordingToggle();
     } else if (event.type === 'image.recording.error') {
@@ -1777,6 +1855,7 @@ async function prepareBackground() {
 onUnmounted(() => {
   componentDisposed = true;
   initRevision++;
+  invalidateSourceSampler();
   screenshotResource.clear();
   nativePreviewResource.clear();
   inputRegionRevision += 1;

@@ -78,7 +78,7 @@ async function pickFile() {
 async function loadImage(reference: ResourceReference) {
   if (disposed) return;
   const revision = ++loadRevision;
-  resource.replace(reference);
+  if (!resource.replace(reference)) return;
   return new Promise<void>((resolve, reject) => {
     const img = new Image();
     img.crossOrigin = 'anonymous';
