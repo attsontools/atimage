@@ -6,7 +6,8 @@ The Host branch `refactor/remove-all-builtins` must not enter `main` until every
 
 ## Repository, SDK and trust prerequisites
 
-- [ ] Separate authorization required: create `attsontools/atimage`, configure its intended default branch and remote, then push the reviewed local history; record the repository and immutable commit.
+- [x] Repository creation completed 2026-12-01 under explicit authorization: created empty public repository `attsontools/atimage` at `https://github.com/attsontools/atimage`. Read-only verification reported `PUBLIC`, `isEmpty: true` and no default branch; no local remote, initialization, configuration or push was included.
+- [ ] Separate authorization required: add the intended local remote, push the reviewed AT.Image history as `main`, verify the immutable remote commit and resulting default branch, then record the evidence. Repository creation did not authorize this push or configuration.
 - [ ] Separate authorization required: protect the AT.Image default branch and release tags, require reviewed PRs and required CI checks, and prevent force-push/deletion/bypass outside approved administration.
 - [ ] Separate authorization required: configure the `prod` Environment with required reviewers and release ref restrictions; verify workflow/job permissions and publication approvals.
 - [x] SDK publication completed 2026-12-01 under explicit authorization: pushed clean branch `feat/image-platform-permissions-publish` at commit `c037669a13b98c5d63c6f19c8ee846a63e40c688` to `attsontools/attool-plugin-sdk`. Direct and proxy commit archives returned HTTP 200; stable patch ID `273574c6b8d42e238642aed3154f29cfcf855c36` matches the reviewed Image SDK change and excludes unrelated commit `ced27fd`.
