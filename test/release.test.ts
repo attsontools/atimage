@@ -60,7 +60,7 @@ describe('native Image release workflow', () => {
     expect(checkout).toHaveLength(2);
     expect(checkout[0].raw).toContain('path: atimage');
     expect(checkout[1].raw).toContain('repository: attsontools/attool-plugin-sdk');
-    expect(checkout[1].raw).toContain('ref: 28ce036d0bc6a784222dd30134149d4f9cc1b14e');
+    expect(checkout[1].raw).toContain('ref: c037669a13b98c5d63c6f19c8ee846a63e40c688');
     expect(checkout[1].raw).toContain('path: attool-plugin-sdk/.worktrees/image-platform-permissions');
     const sdk = step(name, 'Build pinned SDK');
     expect(sdk.raw).toContain('working-directory: attool-plugin-sdk/.worktrees/image-platform-permissions');

@@ -9,7 +9,7 @@ The Host branch `refactor/remove-all-builtins` must not enter `main` until every
 - [ ] Separate authorization required: create `attsontools/atimage`, configure its intended default branch and remote, then push the reviewed local history; record the repository and immutable commit.
 - [ ] Separate authorization required: protect the AT.Image default branch and release tags, require reviewed PRs and required CI checks, and prevent force-push/deletion/bypass outside approved administration.
 - [ ] Separate authorization required: configure the `prod` Environment with required reviewers and release ref restrictions; verify workflow/job permissions and publication approvals.
-- [ ] Separate authorization required: publish SDK commit `28ce036d0bc6a784222dd30134149d4f9cc1b14e` to `attsontools/attool-plugin-sdk`; verify it is downloadable by CI with no revision fallback.
+- [ ] Separate authorization required: publish SDK commit `c037669a13b98c5d63c6f19c8ee846a63e40c688` to `attsontools/attool-plugin-sdk`; verify it is downloadable by CI with no revision fallback.
 - [ ] Replace the local SDK `file:` dependency with an authorized immutable downloadable commit/archive in AT.Image, Host and relevant Catalog fixtures; regenerate lockfiles and prove clean-checkout reproducibility. The Host's older published pin and a sibling SDK checkout are not production completion.
 - [ ] Separate authorization required: push the reviewed immutable SDK pins and application/workflow/checklist changes to their respective repositories; verify the public source matches the approved commits.
 - [ ] Separate authorization required: configure `prod` secret `ATIMAGE_PUBLISHER_KEY_ID` exactly as `attson-image-2026-01`.
