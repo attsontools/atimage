@@ -101,6 +101,9 @@ describe('native Image release workflow', () => {
     expect(fetch.run).toContain('checkout --detach "$VCPKG_COMMIT"');
     expect(step('build', 'Build static Tesseract').run).toContain('install --triplet "${{ matrix.triplet }}"');
     expect(step('build', 'Build static Tesseract').run).toContain('vcpkg${{ matrix.exe }}');
+    expect(step('build', 'Build static Tesseract').run).toContain('for attempt in 1 2 3');
+    expect(step('build', 'Build static Tesseract').run).toContain("Couldn't resolve host name");
+    expect(step('build', 'Build static Tesseract').run).toContain('exit "$status"');
     expect(steps('build').find(s => s.uses === 'dtolnay/rust-toolchain@stable')?.raw).toContain('targets: ${{ matrix.target }}');
     const models = step('build', 'Fetch pinned language models');
     expect(models.run).toContain('${tessdata.commit}/${file}');
@@ -121,6 +124,13 @@ describe('native Image release workflow', () => {
     const msvc = steps('build').find(s => s.uses === 'ilammy/msvc-dev-cmd@v1');
     expect(msvc?.raw).toContain("if: runner.os == 'Windows'");
     expect(msvc?.raw).toContain('arch: x64');
+    const linker = step('build', 'Pin MSVC linker');
+    expect(linker.raw).toContain("if: runner.os == 'Windows'");
+    expect(linker.raw).toContain('shell: pwsh');
+    expect(linker.run).toContain('$env:VCToolsInstallDir');
+    expect(linker.run).toContain('Hostx64\\x64\\link.exe');
+    expect(linker.run).toContain('CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER');
+    expect(linker.run).toContain('$env:GITHUB_ENV');
     expect(step('build', 'Bootstrap vcpkg on Windows').raw).toContain("if: runner.os == 'Windows'");
     expect(step('build', 'Bootstrap vcpkg on Unix').raw).toContain("if: runner.os != 'Windows'");
   });
