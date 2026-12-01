@@ -105,6 +105,15 @@ jobs:
         if: runner.os == 'Windows'
         with:
           arch: x64
+      - name: Pin MSVC linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $linker = Join-Path $env:VCToolsInstallDir 'bin\Hostx64\x64\link.exe'
+          if (!(Test-Path -PathType Leaf $linker)) {
+            throw "MSVC linker is missing from VCToolsInstallDir"
+          }
+          "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$linker" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -131,7 +140,20 @@ jobs:
         shell: pwsh
         run: .runtime-build/vcpkg/bootstrap-vcpkg.bat -disableMetrics
       - name: Build static Tesseract
-        run: .runtime-build/vcpkg/vcpkg${{ matrix.exe }} install --triplet "${{ matrix.triplet }}" --x-manifest-root=. --x-install-root=.runtime-build/installed
+        run: |
+          set +e
+          for attempt in 1 2 3; do
+            log=".runtime-build/vcpkg-install-${attempt}.log"
+            .runtime-build/vcpkg/vcpkg${{ matrix.exe }} install --triplet "${{ matrix.triplet }}" --x-manifest-root=. --x-install-root=.runtime-build/installed 2>&1 | tee "$log"
+            status=${PIPESTATUS[0]}
+            if [ "$status" -eq 0 ]; then
+              exit 0
+            fi
+            if [ "$attempt" -eq 3 ] || ! grep -Eq "Couldn't resolve host name|Could not resolve host|Failed to connect|Connection timed out" "$log"; then
+              exit "$status"
+            fi
+            sleep $((attempt * 10))
+          done
       - name: Fetch pinned language models
         if: steps.runtime-cache.outputs.cache-hit != 'true'
         shell: node {0}
