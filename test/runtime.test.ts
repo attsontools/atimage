@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createRuntimeDescriptor, runtimePolicy, runtimePayloadPaths, validateRuntimeDescriptor, assertNativeTarget, assertTesseractVersion, stageRuntimeLibrary } from '../scripts/prepare-runtime.mjs';
+import { createRuntimeDescriptor, runtimePolicy, runtimePayloadPaths, validateRuntimeDescriptor, assertNativeTarget, assertTesseractVersion, assertWindowsSystemDependencies, stageRuntimeLibrary } from '../scripts/prepare-runtime.mjs';
 import { resolveReleaseTarget } from '../scripts/package-plugin.mjs';
 import { readArchive, writeArchive } from '../scripts/archive.mjs';
 
@@ -113,6 +113,23 @@ describe('pinned source data', () => {
 });
 
 describe('static dependency notices', () => {
+  it('accepts Windows system DLLs and names rejected third-party dependencies', () => {
+    const systemDlls = new Set(['kernel32.dll', 'wldap32.dll']);
+    const systemOnly = `
+      Image has the following dependencies:
+
+        KERNEL32.dll
+        WLDAP32.dll
+        api-ms-win-core-file-l1-1-0.dll
+        ext-ms-win-shell-shell32-l1-2-0.dll
+    `;
+    expect(() => assertWindowsSystemDependencies(systemOnly, systemDlls)).not.toThrow();
+
+    const thirdParty = `${systemOnly}\n        libtesseract-5.dll\n`;
+    expect(() => assertWindowsSystemDependencies(thirdParty, systemDlls))
+      .toThrow(/libtesseract-5\.dll/);
+  });
+
   it('covers the resolved pinned static dependency closure without shipping build tools', () => {
     const paths = runtimePayloadPaths(mac);
     for (const dependency of ['bzip2', 'curl', 'libarchive', 'liblzma', 'libspng', 'libxml2', 'lz4', 'mbedtls', 'openssl', 'zstd']) expect(paths).toContain(`notices/licenses/${dependency}-copyright`);
