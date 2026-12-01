@@ -116,7 +116,13 @@ export async function prepareRuntime({ root, targetTriple, env = process.env }) 
   if (!source.startsWith(`${prefix}${path.sep}`)) throw new Error('Tesseract must belong to the explicit pinned prefix');
   assertNativeTarget(await boundedRead(source, 64 * 1024 * 1024), target);
   assertTesseractVersion(run(source, ['--version']));
-  assertStaticTesseract(source, target);
+  let windowsSystemDlls = new Set();
+  if (target.targetOs === 'windows') {
+    const systemRoot = env.SystemRoot || env.SYSTEMROOT;
+    if (!systemRoot) throw new Error('Windows SystemRoot is required to validate native dependencies');
+    windowsSystemDlls = new Set((await readdir(path.join(systemRoot, 'System32'))).map(name => name.toLowerCase()));
+  }
+  assertStaticTesseract(source, target, windowsSystemDlls);
   for (const language of runtimePolicy.tessdata.languages) assertTessdataHash(language, await boundedRead(path.join(data, `${language}.traineddata`), 16 * 1024 * 1024));
   if (sha256(await boundedRead(path.join(data, 'LICENSE'), 2 * 1024 * 1024)) !== runtimePolicy.tessdata.licenseSha256) throw new Error('Tessdata license differs from the pinned source');
   const output = path.join(root, 'runtimes', targetTriple), stage = `${output}.stage`;
@@ -140,7 +146,14 @@ export async function prepareRuntime({ root, targetTriple, env = process.env }) 
     await rm(output, { recursive: true, force: true }); await rename(stage, output); return output;
   } finally { await rm(stage, { recursive: true, force: true }); }
 }
-function assertStaticTesseract(source, target) {
+export function assertWindowsSystemDependencies(text, systemDllNames) {
+  const system = new Set([...systemDllNames].map(name => name.toLowerCase()));
+  const unexpected = [...text.matchAll(/^\s+([^\s]+\.dll)\s*$/gim)]
+    .map(match => match[1])
+    .filter(name => !/^(api|ext)-ms-win-.*\.dll$/i.test(name) && !system.has(name.toLowerCase()));
+  if (unexpected.length) throw new Error(`Tesseract must use static third-party dependencies; unexpected DLLs: ${[...new Set(unexpected)].sort().join(', ')}`);
+}
+function assertStaticTesseract(source, target, windowsSystemDlls) {
   if (target.targetOs === 'macos') {
     const dependencies = run('otool', ['-L', source]).split('\n').slice(1).map(line => line.trim().split(' (')[0]).filter(Boolean);
     if (dependencies.some(name => !name.startsWith('/usr/lib/') && !name.startsWith('/System/Library/'))) throw new Error('Tesseract must use static third-party dependencies');
@@ -150,7 +163,7 @@ function assertStaticTesseract(source, target) {
     if ([...dynamic.matchAll(/Shared library: \[([^\]]+)\]/g)].some(match => !allowed.test(match[1]))) throw new Error('Tesseract must use static third-party dependencies');
   } else {
     const deps = run('dumpbin', ['/DEPENDENTS', source]);
-    if ([...deps.matchAll(/^\s+([^\s]+\.dll)\s*$/gim)].some(match => !/^(api-ms-win-.*|kernel32|user32|advapi32|shell32|ole32|oleaut32|ws2_32|bcrypt|crypt32|secur32|ntdll|ucrtbase)\.dll$/i.test(match[1]))) throw new Error('Tesseract must use static third-party dependencies');
+    assertWindowsSystemDependencies(deps, windowsSystemDlls);
   }
 }
 export async function stageRuntimeLibrary(source, destination, target) {
