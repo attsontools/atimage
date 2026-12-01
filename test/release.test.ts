@@ -72,8 +72,8 @@ describe('native Image release workflow', () => {
     expect(workflow).not.toContain('Build pinned SDK');
   });
 
-  it('stages a real debug sidecar before the standalone build script runs on a clean test runner', () => {
-    expect(step('test', 'Stage test native service').run).toBe('pnpm stage:service');
+  it('stages a bounded release sidecar before the standalone build script runs on a clean test runner', () => {
+    expect(step('test', 'Stage test native service').run).toBe('pnpm stage:service --release');
     ordered('test', ['Test native service', 'Stage test native service', 'Test standalone shell']);
     expect(step('test', 'Test native service').run).toBe('cargo test --locked');
     expect(step('test', 'Test standalone shell').run).toBe('cargo test --locked --manifest-path src-tauri/Cargo.toml');

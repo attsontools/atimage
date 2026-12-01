@@ -31,7 +31,7 @@ describe('pull request quality workflow', () => {
       'cargo fmt --check --all',
       'cargo fmt --check --manifest-path src-tauri/Cargo.toml',
       'cargo test --locked',
-      'pnpm stage:service',
+      'pnpm stage:service --release',
       'cargo test --locked --manifest-path src-tauri/Cargo.toml'
     ]);
     expect(qualityJob()).toContain('node-version: 22');

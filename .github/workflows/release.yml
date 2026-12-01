@@ -50,7 +50,7 @@ jobs:
       - name: Test native service
         run: cargo test --locked
       - name: Stage test native service
-        run: pnpm stage:service
+        run: pnpm stage:service --release
       - name: Test standalone shell
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
 

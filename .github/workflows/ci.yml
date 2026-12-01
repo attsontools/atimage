@@ -42,5 +42,5 @@ jobs:
       - run: cargo fmt --check --all
       - run: cargo fmt --check --manifest-path src-tauri/Cargo.toml
       - run: cargo test --locked
-      - run: pnpm stage:service
+      - run: pnpm stage:service --release
       - run: cargo test --locked --manifest-path src-tauri/Cargo.toml
