@@ -16,7 +16,7 @@
     "tauri:build": "node scripts/tauri-build.mjs"
   },
   "dependencies": {
-    "@attson/plugin-sdk": "file:../attool-plugin-sdk/.worktrees/image-platform-permissions",
+    "@attson/plugin-sdk": "https://gh-proxy.com/https://github.com/attsontools/attool-plugin-sdk/archive/c037669a13b98c5d63c6f19c8ee846a63e40c688.tar.gz",
     "@tauri-apps/api": "2.12.3",
     "@tauri-apps/plugin-dialog": "2.4.2",
     "naive-ui": "2.44.1",

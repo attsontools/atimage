@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@attson/plugin-sdk':
-        specifier: file:../attool-plugin-sdk/.worktrees/image-platform-permissions
-        version: file:../attool-plugin-sdk/.worktrees/image-platform-permissions
+        specifier: https://gh-proxy.com/https://github.com/attsontools/attool-plugin-sdk/archive/c037669a13b98c5d63c6f19c8ee846a63e40c688.tar.gz
+        version: https://gh-proxy.com/https://github.com/attsontools/attool-plugin-sdk/archive/c037669a13b98c5d63c6f19c8ee846a63e40c688.tar.gz
       '@tauri-apps/api':
         specifier: 2.12.3
         version: 2.12.3
@@ -45,8 +45,9 @@ importers:
 
 packages:
 
-  '@attson/plugin-sdk@file:../attool-plugin-sdk/.worktrees/image-platform-permissions':
-    resolution: {directory: ../attool-plugin-sdk/.worktrees/image-platform-permissions, type: directory}
+  '@attson/plugin-sdk@https://gh-proxy.com/https://github.com/attsontools/attool-plugin-sdk/archive/c037669a13b98c5d63c6f19c8ee846a63e40c688.tar.gz':
+    resolution: {integrity: sha512-H78WBbirRQrgcQeiVwBVak8OahIJdoR8LUlMnMJUDwk/B+BGzYB5BYFGAfojgXznwLZdGmGqJmX4KTsxbD0w0A==, tarball: https://gh-proxy.com/https://github.com/attsontools/attool-plugin-sdk/archive/c037669a13b98c5d63c6f19c8ee846a63e40c688.tar.gz}
+    version: 0.1.0-alpha.2
     engines: {node: '>=22.6'}
 
   '@babel/helper-string-parser@7.29.15':
@@ -725,7 +726,7 @@ packages:
 
 snapshots:
 
-  '@attson/plugin-sdk@file:../attool-plugin-sdk/.worktrees/image-platform-permissions': {}
+  '@attson/plugin-sdk@https://gh-proxy.com/https://github.com/attsontools/attool-plugin-sdk/archive/c037669a13b98c5d63c6f19c8ee846a63e40c688.tar.gz': {}
 
   '@babel/helper-string-parser@7.29.15': {}
 

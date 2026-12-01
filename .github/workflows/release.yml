@@ -24,11 +24,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: atimage
-      - uses: actions/checkout@v4
-        with:
-          repository: attsontools/attool-plugin-sdk
-          ref: c037669a13b98c5d63c6f19c8ee846a63e40c688
-          path: attool-plugin-sdk/.worktrees/image-platform-permissions
       - uses: pnpm/action-setup@v4
         with:
           version: 10.29.3
@@ -37,14 +32,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: |
-            atimage/pnpm-lock.yaml
-            attool-plugin-sdk/.worktrees/image-platform-permissions/pnpm-lock.yaml
-      - name: Build pinned SDK
-        working-directory: attool-plugin-sdk/.worktrees/image-platform-permissions
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm build
+          cache-dependency-path: atimage/pnpm-lock.yaml
       - name: Install Image dependencies
         run: pnpm install --frozen-lockfile
       - run: pnpm test
@@ -89,11 +77,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: atimage
-      - uses: actions/checkout@v4
-        with:
-          repository: attsontools/attool-plugin-sdk
-          ref: c037669a13b98c5d63c6f19c8ee846a63e40c688
-          path: attool-plugin-sdk/.worktrees/image-platform-permissions
       - uses: pnpm/action-setup@v4
         with:
           version: 10.29.3
@@ -102,14 +85,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: |
-            atimage/pnpm-lock.yaml
-            attool-plugin-sdk/.worktrees/image-platform-permissions/pnpm-lock.yaml
-      - name: Build pinned SDK
-        working-directory: attool-plugin-sdk/.worktrees/image-platform-permissions
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm build
+          cache-dependency-path: atimage/pnpm-lock.yaml
       - name: Install Image dependencies
         run: pnpm install --frozen-lockfile
       - name: Sync release versions
@@ -209,11 +185,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: atimage
-      - uses: actions/checkout@v4
-        with:
-          repository: attsontools/attool-plugin-sdk
-          ref: c037669a13b98c5d63c6f19c8ee846a63e40c688
-          path: attool-plugin-sdk/.worktrees/image-platform-permissions
       - uses: actions/download-artifact@v4
         with:
           pattern: image-*
@@ -227,14 +198,7 @@ jobs:
         with:
           node-version: 22
           cache: pnpm
-          cache-dependency-path: |
-            atimage/pnpm-lock.yaml
-            attool-plugin-sdk/.worktrees/image-platform-permissions/pnpm-lock.yaml
-      - name: Build pinned SDK
-        working-directory: attool-plugin-sdk/.worktrees/image-platform-permissions
-        run: |
-          pnpm install --frozen-lockfile
-          pnpm build
+          cache-dependency-path: atimage/pnpm-lock.yaml
       - name: Install Image dependencies
         run: pnpm install --frozen-lockfile
       - name: Verify release asset set

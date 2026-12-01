@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as release from '../scripts/verify-release.mjs';
 
 const workflow = existsSync('.github/workflows/release.yml') ? readFileSync('.github/workflows/release.yml', 'utf8') : '';
+const sdkArchive = 'https://gh-proxy.com/https://github.com/attsontools/attool-plugin-sdk/archive/c037669a13b98c5d63c6f19c8ee846a63e40c688.tar.gz';
 const targets = [
   { runner: 'macos-15', target: 'aarch64-apple-darwin', triplet: 'arm64-osx', os: 'macos', arch: 'aarch64', bundle: 'dmg', exe: '' },
   { runner: 'macos-15-intel', target: 'x86_64-apple-darwin', triplet: 'x64-osx', os: 'macos', arch: 'x86_64', bundle: 'dmg', exe: '' },
@@ -54,19 +55,21 @@ describe('native Image release workflow', () => {
     ]));
   });
 
-  it.each(['test', 'build', 'release'])('sets up the immutable sibling SDK before installing Image in %s', name => {
+  it.each(['test', 'build', 'release'])('installs the immutable SDK archive without a sibling checkout in %s', name => {
     expect(workflow).toContain('working-directory: atimage');
     const checkout = steps(name).filter(s => s.uses === 'actions/checkout@v4');
-    expect(checkout).toHaveLength(2);
+    expect(checkout).toHaveLength(1);
     expect(checkout[0].raw).toContain('path: atimage');
-    expect(checkout[1].raw).toContain('repository: attsontools/attool-plugin-sdk');
-    expect(checkout[1].raw).toContain('ref: c037669a13b98c5d63c6f19c8ee846a63e40c688');
-    expect(checkout[1].raw).toContain('path: attool-plugin-sdk/.worktrees/image-platform-permissions');
-    const sdk = step(name, 'Build pinned SDK');
-    expect(sdk.raw).toContain('working-directory: attool-plugin-sdk/.worktrees/image-platform-permissions');
-    expect(sdk.run).toBe('pnpm install --frozen-lockfile\npnpm build\n');
-    ordered(name, ['Build pinned SDK', 'Install Image dependencies']);
     expect(step(name, 'Install Image dependencies').run).toBe('pnpm install --frozen-lockfile');
+  });
+
+  it('pins the SDK dependency and lockfile to the verified immutable archive', () => {
+    const packageJson = JSON.parse(readFileSync('package.json', 'utf8'));
+    const lockfile = readFileSync('pnpm-lock.yaml', 'utf8');
+    expect(packageJson.dependencies['@attson/plugin-sdk']).toBe(sdkArchive);
+    expect(lockfile).toContain(sdkArchive);
+    expect(workflow).not.toContain('attool-plugin-sdk/.worktrees');
+    expect(workflow).not.toContain('Build pinned SDK');
   });
 
   it('stages a real debug sidecar before the standalone build script runs on a clean test runner', () => {
