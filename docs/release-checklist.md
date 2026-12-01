@@ -1,0 +1,105 @@
+# AT.Image production release gate
+
+Every item below is unexecuted as a production gate. Local unit tests, fixture matrices, test-signed packages, unsigned/ad-hoc macOS artifacts, and source reviews do not satisfy production acceptance. Record the authorized operator, date, immutable commit, run/artifact URL, target/session, digest and result beside each item when it is completed.
+
+The Host branch `refactor/remove-all-builtins` must not enter `main` until every applicable item passes with evidence. No history-data migration, automatic installation, or Host fallback is permitted. Local implementation authorizes no remote mutation. **Every remote operation requires separate explicit authorization**, including each repository creation/configuration, push, secret change, Publisher authorization, tag, Release, Catalog publication/PR/merge, and final Host PR/merge. Approval for one operation or version does not authorize another. Do not run the release workflow before its remote publication effects are authorized.
+
+## Repository, SDK and trust prerequisites
+
+- [ ] Separate authorization required: create `attsontools/atimage`, configure its intended default branch and remote, then push the reviewed local history; record the repository and immutable commit.
+- [ ] Separate authorization required: protect the AT.Image default branch and release tags, require reviewed PRs and required CI checks, and prevent force-push/deletion/bypass outside approved administration.
+- [ ] Separate authorization required: configure the `prod` Environment with required reviewers and release ref restrictions; verify workflow/job permissions and publication approvals.
+- [ ] Separate authorization required: publish SDK commit `28ce036d0bc6a784222dd30134149d4f9cc1b14e` to `attsontools/attool-plugin-sdk`; verify it is downloadable by CI with no revision fallback.
+- [ ] Replace the local SDK `file:` dependency with an authorized immutable downloadable commit/archive in AT.Image, Host and relevant Catalog fixtures; regenerate lockfiles and prove clean-checkout reproducibility. The Host's older published pin and a sibling SDK checkout are not production completion.
+- [ ] Separate authorization required: push the reviewed immutable SDK pins and application/workflow/checklist changes to their respective repositories; verify the public source matches the approved commits.
+- [ ] Separate authorization required: configure `prod` secret `ATIMAGE_PUBLISHER_KEY_ID` exactly as `attson-image-2026-01`.
+- [ ] Separate authorization required: configure `prod` secret `ATIMAGE_PUBLISHER_PRIVATE_KEY` as the production Ed25519 PKCS8 PEM, with an offline backup; do not expose the key in logs or use the public test key.
+- [ ] Separate authorization required: configure `prod` secret `ATIMAGE_PUBLISHER_PUBLIC_KEY` as the matching raw 32-byte base64 public key; independently verify its identity.
+- [ ] Separate authorization required: authorize Publisher `attson-image-2026-01` for `com.attson.image` in production Root; verify the signed Root chain, validity window, sequence and application restriction before any package/Catalog publication.
+- [ ] Separate authorization required: register the real repository and complete Image policy in the production application registry; preserve unrelated applications and do not fabricate release URLs, digests or authorization evidence.
+
+## Five native runners
+
+Each runner must build both distributions from the approved commit using locked dependencies, the immutable SDK and pinned runtime sources. Record native execution evidence; cross-target policy fixtures alone do not qualify.
+
+- [ ] Separate authorization required: run the approved workflow on `macos-15`, target `aarch64-apple-darwin`; run tests, all-four-language OCR, service metadata/runtime verification and installer/package staging.
+- [ ] Separate authorization required: run the approved workflow on `macos-15-intel`, target `x86_64-apple-darwin`; run the same native checks.
+- [ ] Separate authorization required: run the approved workflow on `windows-latest`, target `x86_64-pc-windows-msvc`; run the same native checks and Windows path/filename/executable checks.
+- [ ] Separate authorization required: run the approved workflow on `ubuntu-24.04`, target `x86_64-unknown-linux-gnu`; run the same native checks plus the staged GStreamer/libvpx WebM pipeline.
+- [ ] Separate authorization required: run the approved workflow on `ubuntu-24.04-arm`, target `aarch64-unknown-linux-gnu`; run the same native checks plus the staged GStreamer/libvpx WebM pipeline.
+- [ ] Verify exact Tesseract 5.5.3, four source-pinned models and license hashes, target-specific notices and native architecture; Linux must contain only its exact allowlisted GStreamer plugins/libvpx set. Reject extra/missing/tampered runtime files and foreign-runner execution.
+
+## Two releases and two Catalog publications
+
+For **each** version, the tag, package manifest, service record, `package.json`, both Cargo packages/locks and Tauri configuration must agree. Production verification must use the authorized Publisher identity and must reject `attson-image-test` and relabeled test material.
+
+- [ ] Separate authorization required: create and push `v0.1.0-alpha.0` from the reviewed immutable commit, authorizing its workflow's Release publication effects.
+- [ ] Separate authorization required: publish the production `0.1.0-alpha.0` Release only after all five runner jobs and complete signed-package/installer verification pass.
+- [ ] Verify `0.1.0-alpha.0` contains exactly the ten nonempty regular assets listed below, with production signatures, immutable URLs, SHA-256 and sizes; no extra top-level assets.
+- [ ] Separate authorization required: make the first production Catalog publication for `com.attson.image` version `0.1.0-alpha.0`; separately authorize its Catalog PR and protected merge, then verify the served signed sequence, Root/Publisher chain and all five target downloads.
+- [ ] Separate authorization required: create and push `v0.1.0-alpha.1` from the reviewed follow-up immutable commit, authorizing that workflow's Release publication effects independently.
+- [ ] Separate authorization required: publish the production `0.1.0-alpha.1` Release only after all five runner jobs and complete signed-package/installer verification pass.
+- [ ] Verify `0.1.0-alpha.1` contains exactly the same ten asset names with its own version, production signatures, immutable URLs, SHA-256 and sizes; no extra top-level assets.
+- [ ] Separate authorization required: make the second production Catalog publication for `com.attson.image` version `0.1.0-alpha.1`; separately authorize its Catalog PR and protected merge, then verify a strictly newer signed Catalog and all five target downloads without altering unrelated applications.
+
+For each `V` in `0.1.0-alpha.0` and `0.1.0-alpha.1`, the exact asset set is:
+
+```text
+AT.Image_<V>_macos_aarch64.atpkg
+AT.Image_<V>_macos_x86_64.atpkg
+AT.Image_<V>_windows_x86_64.atpkg
+AT.Image_<V>_linux_aarch64.atpkg
+AT.Image_<V>_linux_x86_64.atpkg
+AT.Image_<V>_macos_aarch64.dmg
+AT.Image_<V>_macos_x86_64.dmg
+AT.Image_<V>_windows_x86_64.exe
+AT.Image_<V>_linux_aarch64.deb
+AT.Image_<V>_linux_x86_64.deb
+```
+
+## Lifecycle acceptance
+
+Run the following with production Catalog packages on all five targets and both Linux session types where supported. Record application version, Host commit, installed package digest, process/window/shortcut/resource cleanup and data checks for each operation. Any additional remote mutation encountered requires separate authorization.
+
+- [ ] Clean Host starts with only application management; Image is absent until the user chooses installation. No automatic install or business command/window/runtime is present in Host source, dist or native bundle.
+- [ ] Install `0.1.0-alpha.0` through the production Catalog; verify permission consent, healthy activation, correct dynamic entry and exactly one service/data owner.
+- [ ] Open/close the Image main page and switch tools; background capture/recording shortcuts and service state remain available without duplicate service processes.
+- [ ] Disable Image with main/overlay/pin windows open and recording/uploads active; stop recovery, close windows, unregister shortcuts, revoke tokens/resources and cancel tracked work. No Host fallback appears.
+- [ ] Re-enable Image; revalidate package hashes, start one background service and restore the application's desired shortcuts without stale resources or registrations.
+- [ ] Uninstall Image with active work; verify service, windows, shortcuts, sessions and temporary-work cleanup. Confirm the selected retain/delete policy affects only the new application's owned data.
+- [ ] Reinstall `0.1.0-alpha.0`; verify new/existing application-data behavior under the chosen uninstall policy and no legacy access.
+- [ ] Update via the second Catalog publication to `0.1.0-alpha.1`; verify pending health check, atomic current/previous replacement, one owner, new service identity and revocation of old generations/resources/shortcuts.
+- [ ] Force first-launch/health failure and verify rollback to the working previous version with stable error/correlation evidence, no orphan service or half-installed version, and no Host fallback.
+- [ ] Exercise explicit supported rollback/recovery from `.1` to `.0`, then recover/update to `.1`; preserve application-owned settings/results according to its contract.
+- [ ] Exercise service crash/reconnect, bounded recovery, explicit disconnect, Host restart and Host exit; recovery must stop after disable/uninstall/disconnect, and active recording interruption must finish with stable terminal state.
+- [ ] Install/run both standalone versions and switch between standalone and plugin clients; verify single service ownership, approved package/runtime discovery and deterministic replacement/disconnect behavior.
+
+## Processing, capture, recording and security
+
+- [ ] Processing: compress, convert, EXIF read/strip, annotation export, preview and save; verify content signatures, decoded size limits, batch bounds, malformed/decompression-bomb rejection and no arbitrary path I/O.
+- [ ] OCR: test `eng`, `chi_sim`, `chi_tra`, `jpn`, permitted combinations and overlay OCR using the actual packaged runtime; missing/corrupt runtime fails closed without PATH/environment/Host fallback.
+- [ ] Capture: region/window/full-screen selection, monitor scale/geometry, annotation, save/copy, cancel and clipboard failure; overlays must not capture their controls and failures must preserve actionable state.
+- [ ] Pin: multiple windows, image loading/copy/save, resize/drag bounds, eight-instance ceiling, ownership and cleanup; reject video metadata and cross-frame/resource access.
+- [ ] Recording: region/window/full-screen, source capability gating, audio/microphone where supported, countdown, pause/resume, shortcut stop, preview seeking, save/discard and cache cleanup; unsupported sources/audio must be explicit.
+- [ ] Recording interruption: source end, overlay destruction, service crash, disconnect, disable/uninstall/update, late completion and concurrent save/preview replacement; verify bounded chunks, sequencing, cancellation and persisted terminal state without stale result resurrection.
+- [ ] Shortcut security: exact background identity, declared targets, bounded payload, invalid/duplicate/conflicting accelerator rejection and atomic rollback; real keypress works after page closure and all registrations disappear on lifecycle teardown.
+- [ ] Resource security: opaque single-use selection grants, no public absolute paths, exact MIME/length/root containment, symlink/traversal rejection, GET/HEAD/single-Range/416 behavior, no-store/nosniff/CORP, frame/origin/app/generation isolation and revocation after close/disable/uninstall/update/rollback/service replacement.
+- [ ] Auxiliary security: only signed entries/presentations, overlay exclusivity, bounded geometry/input regions, pin instance rules and denial of main/incompatible-frame controls; reject forged activations, unknown fields/events and cross-application calls.
+- [ ] Permission/package security: exact five Image permissions, 34 method allowlist, four UI entries, three auxiliary declarations, protocol-1 background service, unique version/target metadata and exact signed payload; test tampered/re-signed source pins, missing/extra files, unsafe ZIP paths/links and foreign targets.
+- [ ] Errors/logs are bounded and path-free; no captured content, private directories, token secrets, native executable paths or Publisher secrets leak to plugin UI or public error output.
+- [ ] Seed sentinel legacy `capture-config.json`, `recording-config.json`, screenshots, pins and recording caches; monitor access and verify byte/metadata identity across all lifecycle operations. Neither Host nor AT.Image may discover, read, migrate, modify or delete them.
+- [ ] Verify every missing/disabled/uninstalled/unavailable Image path, old `lastTool=image`, old CLI/command and shortcut path has no hidden Host fallback and no automatic installation; unavailable historical navigation returns to dashboard.
+
+## Real target/session evidence and Host integration gate
+
+- [ ] macOS arm64: both distributions/versions, real screen permission grant/deny, multi-monitor/scale, screenshot/pin/OCR/recording/audio, shortcuts, resource/security and lifecycle checks.
+- [ ] macOS x64: the complete real-device matrix independently; arm64 results do not substitute.
+- [ ] Windows x64: the complete real-device matrix, source/audio support, path rules, installer/update and process/window teardown.
+- [ ] Linux x64 X11: complete capture/window enumeration/recording/clipboard/shortcut/lifecycle matrix with actual packaged runtime.
+- [ ] Linux x64 Wayland: Portal/PipeWire permission grant/deny, supported source behavior, unavailable window enumeration/capabilities, layer-shell/input regions, GStreamer pipeline, system `--plugin-window` shortcut activation and cleanup.
+- [ ] Linux arm64 X11: the complete native matrix with the arm64 package, runtime and native execution evidence.
+- [ ] Linux arm64 Wayland: the complete Portal/PipeWire/layer-shell/system-shortcut matrix independently with arm64 native execution evidence.
+- [ ] Re-run Host final retirement/package-content tests, full Vitest including actual AT.Image adapter integration, Catalog tests, production frontend build, locked Rust tests, scoped rustfmt and native bundle/content scans; document ignored tests, platform cfg gaps and signer/installer-size limits.
+- [ ] Re-run AT.Image frontend/package/runtime verifier matrices, standalone/plugin builds, locked service/desktop Rust tests and native package verification for the approved immutable SDK/application commits; all five signed production installers/packages must have evidence.
+- [ ] Confirm all unchecked gates now have reviewed production evidence, including repository protection, Publisher/SDK trust, two Releases/two Catalog publications, native behavior, lifecycle, legacy isolation and no fallback. Local success alone cannot authorize integration.
+- [ ] Separate authorization required: push the final reviewed Host branch and create its PR only after the gates pass; separately authorize protected merge of `refactor/remove-all-builtins` into `main`. Any later Host release/tag/push is a further separate authorization.
