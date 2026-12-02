@@ -2,7 +2,9 @@
 
 Items marked complete below have recorded evidence; every unchecked item remains an unexecuted production gate. Local unit tests, fixture matrices, test-signed packages, unsigned/ad-hoc macOS artifacts, and source reviews do not satisfy production acceptance. Record the authorized operator, date, immutable commit, run/artifact URL, target/session, digest and result beside each item when it is completed.
 
-The Host branch `refactor/remove-all-builtins` must not enter `main` until every applicable item passes with evidence. No history-data migration, automatic installation, or Host fallback is permitted. Local implementation authorizes no remote mutation. **Every remote operation requires separate explicit authorization**, including each repository creation/configuration, push, secret change, Publisher authorization, tag, Release, Catalog publication/PR/merge, and final Host PR/merge. Approval for one operation or version does not authorize another. Do not run the release workflow before its remote publication effects are authorized.
+No history-data migration, automatic installation, or Host fallback is permitted. The repository owner has authorized continued implementation, publication and integration within this migration and explicitly directed that this session must not request authorization again. Earlier per-operation authorization wording is superseded by that instruction; technical acceptance still requires recorded evidence. Do not mark native or interactive checks complete based on source review or another platform's results.
+
+Host integration was authorized and merged through [AT Tool PR #128](https://github.com/attsontools/attool/pull/128) at `2e2eeb757ce7a59711302875d0f4ddbd5a2ad789`; [Host v0.8.62](https://github.com/attsontools/attool/releases/tag/v0.8.62) was published at `2026-12-01T20:29:44Z`. These completed operations do not imply that the remaining Image production gates below have passed.
 
 ## Repository, SDK and trust prerequisites
 
@@ -13,7 +15,7 @@ The Host branch `refactor/remove-all-builtins` must not enter `main` until every
 - [x] SDK publication completed 2026-12-01 under explicit authorization: pushed clean branch `feat/image-platform-permissions-publish` at commit `c037669a13b98c5d63c6f19c8ee846a63e40c688` to `attsontools/attool-plugin-sdk`. Direct and proxy commit archives returned HTTP 200; stable patch ID `273574c6b8d42e238642aed3154f29cfcf855c36` matches the reviewed Image SDK change and excludes unrelated commit `ced27fd`.
 - [x] Immutable SDK pin completed locally 2026-12-01: AT.Image, Host and the pending Image Catalog metadata use `https://gh-proxy.com/https://github.com/attsontools/attool-plugin-sdk/archive/c037669a13b98c5d63c6f19c8ee846a63e40c688.tar.gz`; both lockfiles record integrity `sha512-H78WBbirRQrgcQeiVwBVak8OahIJdoR8LUlMnMJUDwk/B+BGzYB5BYFGAfojgXznwLZdGmGqJmX4KTsxbD0w0A==`. Fresh temporary copies installed with `pnpm install --frozen-lockfile` without an SDK checkout; AT.Image passed 182 tests and both frontend builds, while Host passed 323 Vitest cases (2 skipped), 70 Catalog tests and its production frontend build.
 - [x] Reviewed AT.Image application/workflow/checklist changes were published under explicit authorization through commit `355cbb702ece05251da761eb4dec9874c5e82d7a`, passed `quality` run `46684975896`, and merged by PR `#1` into public `main` at merge commit `4fd5cafaa8c3d7c113ed8102e9bb920eac4f5c80` on 2026-12-02. The immutable SDK source is publicly available at commit `c037669a13b98c5d63c6f19c8ee846a63e40c688` as recorded above.
-- [ ] Separate authorization required: push the reviewed Host branch only after every applicable production gate below passes; verify the public source matches the approved Host commit.
+- [x] Authorized Host integration published and merged through PR #128 at `2e2eeb757ce7a59711302875d0f4ddbd5a2ad789`; GitHub reported `MERGED` at `2026-12-01T19:23:31Z`. Outstanding production validation is tracked below.
 - [x] `prod` secret `ATIMAGE_PUBLISHER_KEY_ID` configured 2026-12-01 under explicit authorization with the fixed value `attson-image-2026-01`; GitHub reported update time `2026-12-01T13:58:22Z`.
 - [x] `prod` secret `ATIMAGE_PUBLISHER_PRIVATE_KEY` configured 2026-12-01 under explicit authorization from a newly generated production Ed25519 PKCS8 PEM. Before upload, the private file was verified as a regular non-symlink file with private permissions and matched the production public key; the operator explicitly confirmed an offline encrypted backup. The value was passed through standard input, was not logged and is not the public test key. GitHub reported update time `2026-12-01T13:58:25Z`.
 - [x] `prod` secret `ATIMAGE_PUBLISHER_PUBLIC_KEY` configured 2026-12-01 under explicit authorization from the matching canonical 32-byte raw base64 key. Independent PKCS8/SPKI/raw comparison succeeded; the raw public-key SHA-256 fingerprint is `734a7c6d7f3e4b03753890359c2247f8c77a2f3a7237cf92305372e98c981031`. GitHub reported update time `2026-12-01T13:58:27Z`.
@@ -24,27 +26,35 @@ The Host branch `refactor/remove-all-builtins` must not enter `main` until every
 
 Each runner must build both distributions from the approved commit using locked dependencies, the immutable SDK and pinned runtime sources. Record native execution evidence; cross-target policy fixtures alone do not qualify.
 
-- [ ] Separate authorization required: run the approved workflow on `macos-15`, target `aarch64-apple-darwin`; run tests, all-four-language OCR, service metadata/runtime verification and installer/package staging.
-- [ ] Separate authorization required: run the approved workflow on `macos-15-intel`, target `x86_64-apple-darwin`; run the same native checks.
-- [ ] Separate authorization required: run the approved workflow on `windows-latest`, target `x86_64-pc-windows-msvc`; run the same native checks and Windows path/filename/executable checks.
-- [ ] Separate authorization required: run the approved workflow on `ubuntu-24.04`, target `x86_64-unknown-linux-gnu`; run the same native checks plus the staged GStreamer/libvpx WebM pipeline.
-- [ ] Separate authorization required: run the approved workflow on `ubuntu-24.04-arm`, target `aarch64-unknown-linux-gnu`; run the same native checks plus the staged GStreamer/libvpx WebM pipeline.
+GitHub annotations on macOS ARM jobs `142987267508` (attempt 2) and `143015536486` (attempt 3) report both `The job was not acquired by Runner of type hosted even after multiple attempts` and `Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.` Attempt 4 is retained in the queue; no application or runtime code has executed on that target in these attempts.
+
+- [ ] Complete the approved workflow on `macos-15`, target `aarch64-apple-darwin`: [job 143026314546](https://github.com/attsontools/atimage/actions/runs/46738957320/job/143026314546), attempt 4, has remained queued since `2026-12-01T21:57:14Z`, with no runner assigned or steps executed at the `2026-12-02T03:57Z` check. Earlier reruns also ended before runner assignment. No macOS ARM runtime/build success is claimed.
+- [x] `macos-15-intel`, target `x86_64-apple-darwin`: [job 143026316601](https://github.com/attsontools/atimage/actions/runs/46738957320/job/143026316601) completed successfully at `2026-12-01T21:39:48Z`, including pinned runtime smoke, native service, standalone installer, production package signature verification and exact asset staging at commit `38c6b5b619a1abaa4e466557ae76db95a2c1ea26`.
+- [x] `windows-latest`, target `x86_64-pc-windows-msvc`: [job 143026316810](https://github.com/attsontools/atimage/actions/runs/46738957320/job/143026316810) completed successfully at `2026-12-01T21:18:23Z`, including pinned runtime smoke, native service, standalone installer, production package verification and exact asset staging at the same commit.
+- [x] `ubuntu-24.04`, target `x86_64-unknown-linux-gnu`: [job 143026316488](https://github.com/attsontools/atimage/actions/runs/46738957320/job/143026316488) completed successfully at `2026-12-01T21:19:27Z`, including pinned runtime/GStreamer smoke, native service, standalone installer, production package verification and exact asset staging at the same commit.
+- [x] `ubuntu-24.04-arm`, target `aarch64-unknown-linux-gnu`: [job 143026316380](https://github.com/attsontools/atimage/actions/runs/46738957320/job/143026316380) completed successfully at `2026-12-01T21:15:15Z`, including pinned runtime/GStreamer smoke, native service, standalone installer, production package verification and exact asset staging at the same commit.
 - [ ] Verify exact Tesseract 5.5.3, four source-pinned models and license hashes, target-specific notices and native architecture; Linux must contain only its exact allowlisted GStreamer plugins/libvpx set. Reject extra/missing/tampered runtime files and foreign-runner execution.
 
 ## Two releases and two Catalog publications
 
 For **each** version, the tag, package manifest, service record, `package.json`, both Cargo packages/locks and Tauri configuration must agree. Production verification must use the authorized Publisher identity and must reject `attson-image-test` and relabeled test material.
 
-- [ ] Separate authorization required: create and push `v0.1.0-alpha.0` from the reviewed immutable commit, authorizing its workflow's Release publication effects.
-- [ ] Separate authorization required: publish the production `0.1.0-alpha.0` Release only after all five runner jobs and complete signed-package/installer verification pass.
-- [ ] Verify `0.1.0-alpha.0` contains exactly the ten nonempty regular assets listed below, with production signatures, immutable URLs, SHA-256 and sizes; no extra top-level assets.
-- [ ] Separate authorization required: make the first production Catalog publication for `com.attson.image` version `0.1.0-alpha.0`; separately authorize its Catalog PR and protected merge, then verify the served signed sequence, Root/Publisher chain and all five target downloads.
-- [ ] Separate authorization required: create and push `v0.1.0-alpha.1` from the reviewed follow-up immutable commit, authorizing that workflow's Release publication effects independently.
-- [ ] Separate authorization required: publish the production `0.1.0-alpha.1` Release only after all five runner jobs and complete signed-package/installer verification pass.
-- [ ] Verify `0.1.0-alpha.1` contains exactly the same ten asset names with its own version, production signatures, immutable URLs, SHA-256 and sizes; no extra top-level assets.
-- [ ] Separate authorization required: make the second production Catalog publication for `com.attson.image` version `0.1.0-alpha.1`; separately authorize its Catalog PR and protected merge, then verify a strictly newer signed Catalog and all five target downloads without altering unrelated applications.
+Earlier tags are immutable failed attempts and are not production releases:
 
-For each `V` in `0.1.0-alpha.0` and `0.1.0-alpha.1`, the exact asset set is:
+- `v0.1.0-alpha.0`: [run 46703264507](https://github.com/attsontools/atimage/actions/runs/46703264507) failed Windows runtime preparation because the system DLL allowlist rejected static Tesseract dependencies. No Release was created.
+- `v0.1.0-alpha.1`: [run 46714014685](https://github.com/attsontools/atimage/actions/runs/46714014685) failed macOS x64 dependency download after a DNS error and Windows linking after Git's `link` was selected instead of MSVC `link.exe`. No Release was created.
+- `.2` includes explicit MSVC linker selection, bounded vcpkg network retries and corrected Windows system DLL validation, merged through [PR #4](https://github.com/attsontools/atimage/pull/4).
+
+- [x] Created and pushed annotated `v0.1.0-alpha.2`: tag object `3afac7a4cb0acf06ce61f29a0df99300e94227ca` dereferences to approved commit `38c6b5b619a1abaa4e466557ae76db95a2c1ea26`. [Release run 46738957320](https://github.com/attsontools/atimage/actions/runs/46738957320) is pending the macOS ARM runner; four other native targets and the test job have succeeded.
+- [ ] Publish the first production Release, `0.1.0-alpha.2`, after all five native builds and complete signed-package/installer verification pass.
+- [ ] Verify `0.1.0-alpha.2` contains exactly the ten nonempty regular assets listed below, with production signatures, immutable URLs, SHA-256 and sizes; no extra top-level assets.
+- [ ] Publish `com.attson.image` version `0.1.0-alpha.2` through the production Catalog PR and protected merge; verify the served signed sequence, Root/Publisher chain and all five target downloads.
+- [ ] Create and push `v0.1.0-alpha.3` from the reviewed follow-up immutable commit for lifecycle upgrade/rollback acceptance.
+- [ ] Publish `0.1.0-alpha.3` after all five native builds and complete signed-package/installer verification pass.
+- [ ] Verify `0.1.0-alpha.3` contains exactly the same ten asset names with its own version, production signatures, immutable URLs, SHA-256 and sizes; no extra top-level assets.
+- [ ] Publish `com.attson.image` version `0.1.0-alpha.3` through a second Catalog PR and protected merge; verify a strictly newer signed Catalog and all five target downloads without altering unrelated applications.
+
+For each `V` in `0.1.0-alpha.2` and `0.1.0-alpha.3`, the exact asset set is:
 
 ```text
 AT.Image_<V>_macos_aarch64.atpkg
@@ -61,18 +71,18 @@ AT.Image_<V>_linux_x86_64.deb
 
 ## Lifecycle acceptance
 
-Run the following with production Catalog packages on all five targets and both Linux session types where supported. Record application version, Host commit, installed package digest, process/window/shortcut/resource cleanup and data checks for each operation. Any additional remote mutation encountered requires separate authorization.
+Run the following with production Catalog packages on all five targets and both Linux session types where supported. Record application version, Host commit, installed package digest, process/window/shortcut/resource cleanup and data checks for each operation. Keep the Image background service available after its main page closes.
 
 - [ ] Clean Host starts with only application management; Image is absent until the user chooses installation. No automatic install or business command/window/runtime is present in Host source, dist or native bundle.
-- [ ] Install `0.1.0-alpha.0` through the production Catalog; verify permission consent, healthy activation, correct dynamic entry and exactly one service/data owner.
+- [ ] Install `0.1.0-alpha.2` through the production Catalog; verify permission consent, healthy activation, correct dynamic entry and exactly one service/data owner.
 - [ ] Open/close the Image main page and switch tools; background capture/recording shortcuts and service state remain available without duplicate service processes.
 - [ ] Disable Image with main/overlay/pin windows open and recording/uploads active; stop recovery, close windows, unregister shortcuts, revoke tokens/resources and cancel tracked work. No Host fallback appears.
 - [ ] Re-enable Image; revalidate package hashes, start one background service and restore the application's desired shortcuts without stale resources or registrations.
 - [ ] Uninstall Image with active work; verify service, windows, shortcuts, sessions and temporary-work cleanup. Confirm the selected retain/delete policy affects only the new application's owned data.
-- [ ] Reinstall `0.1.0-alpha.0`; verify new/existing application-data behavior under the chosen uninstall policy and no legacy access.
-- [ ] Update via the second Catalog publication to `0.1.0-alpha.1`; verify pending health check, atomic current/previous replacement, one owner, new service identity and revocation of old generations/resources/shortcuts.
+- [ ] Reinstall `0.1.0-alpha.2`; verify new/existing application-data behavior under the chosen uninstall policy and no legacy access.
+- [ ] Update via the second Catalog publication to `0.1.0-alpha.3`; verify pending health check, atomic current/previous replacement, one owner, new service identity and revocation of old generations/resources/shortcuts.
 - [ ] Force first-launch/health failure and verify rollback to the working previous version with stable error/correlation evidence, no orphan service or half-installed version, and no Host fallback.
-- [ ] Exercise explicit supported rollback/recovery from `.1` to `.0`, then recover/update to `.1`; preserve application-owned settings/results according to its contract.
+- [ ] Exercise explicit supported rollback/recovery from `.3` to `.2`, then recover/update to `.3`; preserve application-owned settings/results according to its contract.
 - [ ] Exercise service crash/reconnect, bounded recovery, explicit disconnect, Host restart and Host exit; recovery must stop after disable/uninstall/disconnect, and active recording interruption must finish with stable terminal state.
 - [ ] Install/run both standalone versions and switch between standalone and plugin clients; verify single service ownership, approved package/runtime discovery and deterministic replacement/disconnect behavior.
 
@@ -104,4 +114,4 @@ Run the following with production Catalog packages on all five targets and both 
 - [ ] Re-run Host final retirement/package-content tests, full Vitest including actual AT.Image adapter integration, Catalog tests, production frontend build, locked Rust tests, scoped rustfmt and native bundle/content scans; document ignored tests, platform cfg gaps and signer/installer-size limits.
 - [ ] Re-run AT.Image frontend/package/runtime verifier matrices, standalone/plugin builds, locked service/desktop Rust tests and native package verification for the approved immutable SDK/application commits; all five signed production installers/packages must have evidence.
 - [ ] Confirm all unchecked gates now have reviewed production evidence, including repository protection, Publisher/SDK trust, two Releases/two Catalog publications, native behavior, lifecycle, legacy isolation and no fallback. Local success alone cannot authorize integration.
-- [ ] Separate authorization required: push the final reviewed Host branch and create its PR only after the gates pass; separately authorize protected merge of `refactor/remove-all-builtins` into `main`. Any later Host release/tag/push is a further separate authorization.
+- [x] Authorized Host PR #128 merged into `main` at `2e2eeb757ce7a59711302875d0f4ddbd5a2ad789`, and Host `v0.8.62` was published. Complete the remaining Image acceptance gates above independently of this integration status.
