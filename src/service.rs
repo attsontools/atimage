@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -29,6 +30,7 @@ use crate::ImageError;
 
 pub struct ImageService {
     lifecycle: RwLock<bool>,
+    permission_refresh_pending: AtomicBool,
     settings: Mutex<ServiceSettings>,
     resources: Arc<ResourceRegistry>,
     blobs: BlobStore,
@@ -253,6 +255,7 @@ impl ImageService {
         shortcuts::validate_pair(&settings.get())?;
         Ok(Self {
             lifecycle: RwLock::new(false),
+            permission_refresh_pending: AtomicBool::new(false),
             settings: Mutex::new(ServiceSettings {
                 store: settings,
                 revision: 0,
@@ -353,7 +356,18 @@ impl ImageService {
                 "ocr": self.processor.ocr_available()
             }),
             ImageRequest::CapturePrepare(params) => {
-                to_value(self.capture()?.prepare(params.mode, now_ms)?)?
+                let result = self.capture()?.prepare(params.mode, now_ms);
+                if result
+                    .as_ref()
+                    .is_err_and(|error| error.code == "IMAGE_CAPTURE_PERMISSION_REQUIRED")
+                {
+                    self.permission_refresh_pending
+                        .store(true, Ordering::Release);
+                } else if result.is_ok() {
+                    self.permission_refresh_pending
+                        .store(false, Ordering::Release);
+                }
+                to_value(result?)?
             }
             ImageRequest::CaptureCommit(params) => {
                 to_value(self.capture()?.commit(&params.resource_id, now_ms)?)?
@@ -488,6 +502,13 @@ impl ImageService {
         kind: &str,
         path: std::path::PathBuf,
     ) -> Result<String, ImageError> {
+        let stopped = self.lifecycle.read().map_err(|_| service_error())?;
+        if *stopped {
+            return Err(ImageError::new(
+                "IMAGE_SERVICE_STOPPED",
+                "Image service has stopped",
+            ));
+        }
         self.selections.grant(kind, path)
     }
 
@@ -510,6 +531,34 @@ impl ImageService {
             return Ok(());
         }
         *stopped = true;
+        self.cleanup()
+    }
+
+    pub(crate) fn retire_for_permission_refresh(&self) -> Result<bool, ImageError> {
+        if !self.permission_refresh_pending.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        let Ok(mut stopped) = self.lifecycle.try_write() else {
+            return Ok(false);
+        };
+        if *stopped || !self.permission_refresh_pending.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        if self.recording.has_active()?
+            || self.recording_chunks.has_active()?
+            || self.blobs.has_active()?
+            || self.resources.has_entries()?
+            || self.selections.has_pending()?
+        {
+            return Ok(false);
+        }
+        // CoreGraphics caches denied permission in the process, which outlives the desktop client.
+        *stopped = true;
+        self.cleanup()?;
+        Ok(true)
+    }
+
+    fn cleanup(&self) -> Result<(), ImageError> {
         let recording = self.shutdown_recording();
         let blobs = self.blobs.shutdown();
         let resources = self.resources.shutdown();

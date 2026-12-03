@@ -21,6 +21,9 @@ pub struct SelectedSaveTarget {
 }
 
 pub trait SelectionResolver: Send + Sync {
+    fn has_pending(&self) -> Result<bool, ImageError> {
+        Ok(true)
+    }
     fn grant(&self, _kind: &str, _path: PathBuf) -> Result<String, ImageError> {
         Err(selection_error())
     }
@@ -32,6 +35,9 @@ pub trait SelectionResolver: Send + Sync {
 pub struct UnavailableSelections;
 
 impl SelectionResolver for UnavailableSelections {
+    fn has_pending(&self) -> Result<bool, ImageError> {
+        Ok(false)
+    }
     fn consume_file(&self, _token: &str) -> Result<SelectedFile, ImageError> {
         Err(selection_error())
     }
@@ -71,6 +77,13 @@ impl DialogSelections {
 }
 
 impl SelectionResolver for DialogSelections {
+    fn has_pending(&self) -> Result<bool, ImageError> {
+        Ok(!self
+            .entries
+            .lock()
+            .map_err(|_| selection_error())?
+            .is_empty())
+    }
     fn grant(&self, kind: &str, path: PathBuf) -> Result<String, ImageError> {
         if !path.is_absolute() || !matches!(kind, "file" | "directory" | "save") {
             return Err(selection_error());
