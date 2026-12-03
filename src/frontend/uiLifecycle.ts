@@ -71,7 +71,7 @@ export function createCompletionInbox() {
 export function captureFailureMessage(error: unknown): string {
   const code = error && typeof error === 'object' && 'code' in error ? error.code : error;
   if (code === 'IMAGE_CAPTURE_PERMISSION_REQUIRED') {
-    return '无法截图：请在系统设置 → 隐私与安全性 → 屏幕录制（或屏幕与系统音频录制）中为当前应用开启权限，然后重试；若系统提示，请退出并重新打开应用。';
+    return '无法截图：请在系统设置 → 隐私与安全性 → 屏幕录制（或屏幕与系统音频录制）中为当前应用开启权限，然后重试。图片服务会在空闲时自动重连；为保护当前图片与录屏，有任务或预览时会延后。';
   }
   if (code === 'IMAGE_CAPTURE_CANCELLED') return '截图已取消，请重试。';
   return '无法准备截图，请检查屏幕访问权限后重试。';

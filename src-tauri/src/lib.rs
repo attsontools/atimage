@@ -3,6 +3,7 @@ mod shortcut_registration;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
@@ -24,6 +25,8 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 type Result<T> = std::result::Result<T, ServiceSupervisorError>;
 
 struct DesktopService {
+    background_enabled: AtomicBool,
+    connection_operation: Mutex<()>,
     service: Arc<StandaloneService>,
     resources: Arc<ResourceSessions>,
     forwarder: Mutex<Option<(u64, JoinHandle<()>)>>,
@@ -34,6 +37,10 @@ struct DesktopService {
 
 impl DesktopService {
     async fn connect(&self, app: AppHandle) -> Result<()> {
+        let _operation = self.connection_operation.lock().await;
+        if !self.background_enabled.load(Ordering::Acquire) {
+            return Ok(());
+        }
         self.service.connect().await?;
         let mut forwarder = self.forwarder.lock().await;
         let generation = self.service.generation();
@@ -98,6 +105,8 @@ impl DesktopService {
     }
 
     async fn disconnect(&self, app: &AppHandle) {
+        self.background_enabled.store(false, Ordering::Release);
+        let _operation = self.connection_operation.lock().await;
         if let Some((_, forwarder)) = self.forwarder.lock().await.take() {
             forwarder.abort();
         }
@@ -275,6 +284,7 @@ async fn with_resource_urls(
 
 #[tauri::command]
 async fn image_service_connect(service: State<'_, DesktopService>, app: AppHandle) -> Result<()> {
+    service.background_enabled.store(true, Ordering::Release);
     service.connect(app).await
 }
 #[tauri::command]
@@ -294,6 +304,7 @@ async fn image_service_request(
 ) -> Result<Value> {
     atimage::protocol::parse_request(&method, params.clone())
         .map_err(|error| ServiceSupervisorError::new(error.code, error.message))?;
+    service.background_enabled.store(true, Ordering::Release);
     service.connect(window.app_handle().clone()).await?;
     let result = if matches!(
         method.as_str(),
@@ -545,6 +556,8 @@ pub fn run() {
                 Duration::from_secs(10),
             );
             app.manage(DesktopService {
+                background_enabled: AtomicBool::new(true),
+                connection_operation: Mutex::new(()),
                 service: Arc::new(StandaloneService::new(supervisor)),
                 resources: Arc::new(ResourceSessions::new(data)),
                 forwarder: Mutex::new(None),
@@ -579,8 +592,14 @@ pub fn run() {
             });
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let state = handle.state::<DesktopService>();
-                let _ = state.connect(handle.clone()).await;
+                let mut recovery = tokio::time::interval(Duration::from_millis(500));
+                loop {
+                    recovery.tick().await;
+                    let state = handle.state::<DesktopService>();
+                    if state.background_enabled.load(Ordering::Acquire) {
+                        let _ = state.connect(handle.clone()).await;
+                    }
+                }
             });
             Ok(())
         })

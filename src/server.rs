@@ -1,7 +1,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 
 use fs2::FileExt;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -16,6 +17,7 @@ use crate::transport::{
 use crate::{write_endpoint, Endpoint, ImageService};
 
 const MAX_LINE_BYTES: usize = crate::transport::MAX_ENVELOPE_BYTES;
+type PendingReplies = Arc<StdMutex<Option<usize>>>;
 
 pub struct ServiceServer {
     listener: TcpListener,
@@ -109,9 +111,19 @@ impl ServiceServer {
 
     pub async fn run(self) -> Result<(), ServiceError> {
         let mut connections = JoinSet::new();
+        let pending_replies = Arc::new(StdMutex::new(Some(0)));
+        let mut recovery = tokio::time::interval(Duration::from_millis(100));
         loop {
             tokio::select! {
                 _ = self.stop.notified() => break,
+                _ = recovery.tick() => {
+                    let mut pending = pending_replies.lock().map_err(|_| start_error())?;
+                    if *pending == Some(0)
+                        && self.service.retire_for_permission_refresh()? {
+                        *pending = None;
+                        break;
+                    }
+                }
                 accepted = self.listener.accept() => {
                     let (stream, _) = accepted.map_err(|_| ServiceError::new(
                         "IMAGE_SERVICE_ACCEPT_FAILED",
@@ -123,6 +135,7 @@ impl ServiceServer {
                         self.token.clone(),
                         self.data_directory.to_string_lossy().into_owned(),
                         self.stop.clone(),
+                        pending_replies.clone(),
                     ));
                 }
                 Some(_) = connections.join_next(), if !connections.is_empty() => {}
@@ -145,6 +158,7 @@ async fn handle_connection(
     token: String,
     data_directory: String,
     stop: Arc<Notify>,
+    pending_replies: PendingReplies,
 ) -> Result<(), ServiceError> {
     let (reader, writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
@@ -196,7 +210,15 @@ async fn handle_connection(
     });
     let _event_guard = AbortOnDrop(event_task.abort_handle());
     let mut requests = JoinSet::new();
-    let result = serve_requests(&mut reader, &writer, service, &mut requests, stop).await;
+    let result = serve_requests(
+        &mut reader,
+        &writer,
+        service,
+        &mut requests,
+        stop,
+        pending_replies,
+    )
+    .await;
     event_task.abort();
     let _ = event_task.await;
     requests.abort_all();
@@ -210,6 +232,7 @@ async fn serve_requests<R>(
     service: Arc<ImageService>,
     requests: &mut JoinSet<()>,
     stop: Arc<Notify>,
+    pending_replies: PendingReplies,
 ) -> Result<(), ServiceError>
 where
     R: AsyncBufRead + Unpin,
@@ -326,7 +349,9 @@ where
         }
         let service = service.clone();
         let writer = writer.clone();
+        let pending_reply = PendingReply::begin(&pending_replies)?;
         requests.spawn(async move {
+            let _pending_reply = pending_reply;
             let error_request_id = request_id.clone();
             let reply = match tokio::task::spawn_blocking(move || operation(&service))
                 .await
@@ -356,6 +381,29 @@ where
             }
         });
         while requests.try_join_next().is_some() {}
+    }
+}
+
+struct PendingReply(PendingReplies);
+
+impl PendingReply {
+    fn begin(pending_replies: &PendingReplies) -> Result<Self, ServiceError> {
+        let mut pending = pending_replies.lock().map_err(|_| start_error())?;
+        let count = pending
+            .as_mut()
+            .ok_or_else(|| invalid_request("Image service is restarting"))?;
+        *count += 1;
+        Ok(Self(pending_replies.clone()))
+    }
+}
+
+impl Drop for PendingReply {
+    fn drop(&mut self) {
+        if let Ok(mut pending) = self.0.lock() {
+            if let Some(count) = pending.as_mut() {
+                *count -= 1;
+            }
+        }
     }
 }
 

@@ -321,6 +321,7 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-global-shortcut",
  "tempfile",
+ "tokio",
  "uuid",
 ]
 

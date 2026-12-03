@@ -147,6 +147,14 @@ impl BlobStore {
         Ok(())
     }
 
+    pub(crate) fn has_active(&self) -> Result<bool, ImageError> {
+        Ok(!self
+            .sessions
+            .lock()
+            .map_err(|_| blob_error("IMAGE_BLOB_IO_FAILED"))?
+            .is_empty())
+    }
+
     pub fn shutdown(&self) -> Result<(), ImageError> {
         let mut sessions = self
             .sessions

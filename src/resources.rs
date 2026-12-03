@@ -125,6 +125,14 @@ impl ResourceRegistry {
         self.resolve(resource_id, &self.generation, now_ms)
     }
 
+    pub(crate) fn has_entries(&self) -> Result<bool, ImageError> {
+        Ok(!self
+            .entries
+            .lock()
+            .map_err(|_| resource_error())?
+            .is_empty())
+    }
+
     pub fn shutdown(&self) -> Result<(), ImageError> {
         let mut entries = self.entries.lock().map_err(|_| resource_error())?;
         let mut failed = false;
