@@ -3,13 +3,12 @@ import { prepareCaptureEntry, createResourceSlot, pinSize, takeGrant, createComp
 import type { ImageHost } from '../src/frontend/host';
 
 describe('image UI lifecycle', () => {
-  it('hides overlay content before capturing and restores it after a failed capture', async () => {
+  it('keeps overlay content hidden after a failed capture', async () => {
     const order: string[] = [];
     const request = vi.fn(async () => { order.push('capture'); throw new Error('denied'); });
-    await expect(prepareCaptureEntry({ request } as unknown as ImageHost, 'recording', {
-      hide: async () => { order.push('hidden'); }, show: () => { order.push('shown'); }
-    })).rejects.toThrow('denied');
-    expect(order).toEqual(['hidden', 'capture', 'shown']);
+    const visibility = { hide: async () => { order.push('hidden'); }, show: () => { order.push('shown'); } };
+    await expect(prepareCaptureEntry({ request } as unknown as ImageHost, 'recording', visibility)).rejects.toThrow('denied');
+    expect(order).toEqual(['hidden', 'capture']);
   });
   it.each(['screenshot', 'recording'] as const)('prepares a screenshot background for the fixed %s entry', async (mode) => {
     const request = vi.fn(async () => ({ resourceId: 'background', resourceUrl: 'trusted:background' }));

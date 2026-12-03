@@ -57,6 +57,7 @@ export function setupComponent(file: string, overrides: Partial<ImageHost> = {})
     '../recording/recording': recording,
     '../recording/captureRecording': captureRecording,
     '../image/appState': appState,
+    './appState': appState,
     '../image/shortcut': shortcut,
     './captureRegion': captureRegion,
     './captureOcr': captureOcr
@@ -78,6 +79,11 @@ export function setupComponent(file: string, overrides: Partial<ImageHost> = {})
 }
 
 export function installBrowserStubs() {
+  vi.stubGlobal('Image', class {
+    onload: (() => void) | null = null; onerror: (() => void) | null = null;
+    crossOrigin = ''; naturalWidth = 800; naturalHeight = 600;
+    set src(_value: string) { queueMicrotask(() => this.onload?.()); }
+  });
   const context = { drawImage: vi.fn(), getImageData: vi.fn(() => ({ data: new Uint8Array([0, 0, 0, 255]) })) };
   const video = { muted: false, playsInline: false, srcObject: null, play: vi.fn(async () => {}), videoWidth: 800, videoHeight: 600, addEventListener: vi.fn() };
   vi.stubGlobal('window', { innerWidth: 800, innerHeight: 600, screen: { availTop: 0, availHeight: 600 }, screenY: 0, addEventListener: vi.fn(), removeEventListener: vi.fn() });

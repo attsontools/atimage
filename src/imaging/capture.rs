@@ -38,10 +38,14 @@ pub struct CaptureMonitor {
 #[derive(Debug, Clone)]
 pub enum CaptureBackendError {
     Cancelled,
+    PermissionRequired,
     Failed(String),
 }
 
 pub trait CaptureBackend: Send + Sync {
+    fn ensure_access(&self) -> Result<(), CaptureBackendError> {
+        Ok(())
+    }
     fn wait_for_overlay_hidden(&self) -> Result<(), CaptureBackendError>;
     fn monitors(&self) -> Result<Vec<CaptureMonitor>, CaptureBackendError>;
     fn capture_monitor(&self, monitor: &CaptureMonitor) -> Result<Vec<u8>, CaptureBackendError>;
@@ -110,6 +114,7 @@ impl CaptureEngine {
     }
 
     fn prepare_screenshot(&self, now_ms: u64) -> Result<CapturePrepareResponse, ImageError> {
+        self.backend.ensure_access().map_err(map_backend_error)?;
         self.backend
             .wait_for_overlay_hidden()
             .map_err(map_backend_error)?;
@@ -284,6 +289,10 @@ fn map_backend_error(error: CaptureBackendError) -> ImageError {
         CaptureBackendError::Cancelled => {
             ImageError::new("IMAGE_CAPTURE_CANCELLED", "Image capture was cancelled")
         }
+        CaptureBackendError::PermissionRequired => ImageError::new(
+            "IMAGE_CAPTURE_PERMISSION_REQUIRED",
+            "Screen capture permission is required",
+        ),
         CaptureBackendError::Failed(_) => capture_error(),
     }
 }
@@ -306,6 +315,15 @@ impl SystemCaptureBackend {
 
 #[cfg(target_os = "macos")]
 impl CaptureBackend for SystemCaptureBackend {
+    fn ensure_access(&self) -> Result<(), CaptureBackendError> {
+        let access = core_graphics::access::ScreenCaptureAccess;
+        if access.preflight() || access.request() {
+            Ok(())
+        } else {
+            Err(CaptureBackendError::PermissionRequired)
+        }
+    }
+
     fn wait_for_overlay_hidden(&self) -> Result<(), CaptureBackendError> {
         std::thread::sleep(Duration::from_millis(120));
         Ok(())
