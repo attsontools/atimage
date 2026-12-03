@@ -4,7 +4,7 @@ import { host } from '@runtime-host';
 import { useMessage } from 'naive-ui';
 import { uploadBlob as uploadImageBlob } from '../../frontend/blobUpload';
 import { createRecordingUpload } from '../../frontend/recordingUpload';
-import { createResourceSlot, prepareCaptureEntry } from '../../frontend/uiLifecycle';
+import { captureFailureMessage, createResourceSlot, prepareCaptureEntry } from '../../frontend/uiLifecycle';
 import {
   expandCaptureInputRegion,
   mapSelectionToSource,
@@ -115,6 +115,7 @@ interface Rect {
 
 const bgSrc = ref('');
 const backgroundHidden = ref(true);
+const captureReady = ref(false);
 const screenshotBgSrc = ref('');
 const viewportW = ref(1);
 const viewportH = ref(1);
@@ -337,14 +338,14 @@ let inputRegionRevision = 0;
 const recordingPrepared = computed(() => recordingState.value === 'selecting-region');
 const recordingActive = computed(() => ['countdown', 'recording', 'paused', 'stopping'].includes(recordingState.value));
 const isLive = computed(() => recordingState.value === 'recording' || recordingState.value === 'paused');
-const modeLocked = computed(() => recordingActive.value || recordingState.value === 'preparing-source');
+const modeLocked = computed(() => !captureReady.value || recordingActive.value || recordingState.value === 'preparing-source');
 const recordingStartPending = computed(() => recordingState.value === 'countdown' && countdown.value === 0);
 const overlaySelectingEnabled = computed(() =>
-  captureMode.value === 'screenshot'
-  || (captureMode.value === 'recording' && recordingPrepared.value && recordingSource.value === 'region')
+  captureReady.value && (captureMode.value === 'screenshot'
+  || (captureMode.value === 'recording' && recordingPrepared.value && recordingSource.value === 'region'))
 );
 const showSelectionUi = computed(() =>
-  !isLive.value
+  captureReady.value && !isLive.value
   && recordingState.value !== 'stopping'
   && !recordingStartPending.value
 );
@@ -923,6 +924,9 @@ function reselect() {
 }
 
 async function composeCanvas(includeAnnotations = true): Promise<HTMLCanvasElement | null> {
+  if (!captureReady.value) return null;
+  const revision = initRevision;
+  const source = bgSrc.value;
   const sel = selection.value;
   if (!sel) return null;
   const out = document.createElement('canvas');
@@ -935,8 +939,9 @@ async function composeCanvas(includeAnnotations = true): Promise<HTMLCanvasEleme
   await new Promise<void>((resolve, reject) => {
     img.onload = () => resolve();
     img.onerror = () => reject(new Error('load desktop image failed'));
-    img.src = bgSrc.value;
+    img.src = source;
   });
+  if (!captureReady.value || revision !== initRevision || source !== bgSrc.value) return null;
   ctx.drawImage(
     img,
     sel.x * scale.value,
@@ -1562,6 +1567,10 @@ async function resetRecordingSource() {
 
 async function selectCaptureMode(next: CaptureMode) {
   if (next === captureMode.value || modeLocked.value) return;
+  if (!screenshotBgSrc.value) {
+    await prepareBackground();
+    if (!captureReady.value) return;
+  }
   if (captureMode.value === 'recording') await resetRecordingSource();
   captureMode.value = next;
   bgSrc.value = screenshotBgSrc.value;
@@ -1684,6 +1693,8 @@ function onKeydown(event: KeyboardEvent) {
   if (event.key === 'Escape') {
     event.preventDefault();
     void cancel();
+  } else if (!captureReady.value) {
+    return;
   } else if (!captureOcrAllowsGlobalShortcut(ocrState.value.phase, event.key)) {
     return;
   } else if (captureMode.value === 'recording') {
@@ -1726,9 +1737,16 @@ watch(recordingState, (state, previous) => {
 
 async function applyInitPayload(payload: InitPayload) {
   if (componentDisposed || !payload.resourceId || screenshotResource.isReleased(payload.resourceId)) return;
-  if (payload.resourceId === currentInitRequestId) {
+  if (payload.resourceId === currentInitRequestId && captureReady.value) {
     if (screenshotResource.current?.resourceUrl !== payload.resourceUrl) {
-      if (!screenshotResource.replace(payload)) return;
+      const revision = ++initRevision;
+      try {
+        await loadBackground(payload.resourceUrl);
+      } catch (error) {
+        if (!componentDisposed && revision === initRevision) throw error;
+        return;
+      }
+      if (componentDisposed || revision !== initRevision || !screenshotResource.replace(payload)) return;
       screenshotBgSrc.value = payload.resourceUrl;
       if (!nativeSessionId) bgSrc.value = payload.resourceUrl;
       invalidateSourceSampler();
@@ -1737,8 +1755,18 @@ async function applyInitPayload(payload: InitPayload) {
   }
   currentInitRequestId = payload.resourceId;
   const revision = ++initRevision;
+  captureReady.value = false;
+  backgroundHidden.value = true;
+  resetState();
   await cleanupRecordingSource();
   if (componentDisposed || revision !== initRevision || !screenshotResource.replace(payload)) return;
+  try {
+    await loadBackground(payload.resourceUrl);
+  } catch (error) {
+    if (!componentDisposed && revision === initRevision) throw error;
+    return;
+  }
+  if (componentDisposed || revision !== initRevision || screenshotResource.isReleased(payload.resourceId)) return;
   invalidateSourceSampler();
   screenshotBgSrc.value = payload.resourceUrl;
   bgSrc.value = screenshotBgSrc.value;
@@ -1764,6 +1792,40 @@ async function applyInitPayload(payload: InitPayload) {
   if (captureMode.value === 'recording' && recordingSource.value === 'region') {
     enterRegionSelection();
   }
+  captureReady.value = true;
+  backgroundHidden.value = false;
+}
+
+function loadBackground(url: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    const timer = setTimeout(() => finish(new Error('IMAGE_CAPTURE_BACKGROUND_UNAVAILABLE')), 10000);
+    function finish(error?: Error) {
+      clearTimeout(timer);
+      image.onload = null;
+      image.onerror = null;
+      if (error) reject(error); else resolve();
+    }
+    image.onload = () => finish(image.naturalWidth > 0 && image.naturalHeight > 0 ? undefined : new Error('IMAGE_CAPTURE_BACKGROUND_UNAVAILABLE'));
+    image.onerror = () => finish(new Error('IMAGE_CAPTURE_BACKGROUND_UNAVAILABLE'));
+    image.crossOrigin = 'anonymous';
+    image.src = url;
+  });
+}
+
+async function failBackground(error: unknown) {
+  if (componentDisposed) return;
+  initRevision++;
+  captureReady.value = false;
+  backgroundHidden.value = true;
+  currentInitRequestId = '';
+  screenshotResource.clear();
+  screenshotBgSrc.value = '';
+  bgSrc.value = '';
+  invalidateSourceSampler();
+  resetState();
+  message.error(captureFailureMessage(error), { duration: 10000 });
+  await host.closeWindow().catch(() => {});
 }
 
 function handleRecordingToggle() {
@@ -1803,7 +1865,7 @@ onMounted(async () => {
   removeHostEvents = host.onEvent((event) => {
     if (event.type === 'image.capture.activated') {
       const payload = (event.payload ?? event) as unknown as InitPayload;
-      if (payload.resourceId) void applyInitPayload(payload);
+      if (payload.resourceId) void applyInitPayload(payload).catch(failBackground);
       else void prepareBackground();
     } else if (event.type === 'image.window.activated') {
       const payload = event.payload as { recordingOptions?: RecordingOptions } | undefined;
@@ -1813,7 +1875,15 @@ onMounted(async () => {
         if (!nativeCapabilities.value.microphoneSupported) recordingOptions.value.microphone = false;
       }
     } else if (event.type === 'image.resource.release' && typeof event.resourceId === 'string') {
-      if (currentInitRequestId === event.resourceId) initRevision++;
+      if (currentInitRequestId === event.resourceId) {
+        initRevision++;
+        if (captureMode.value === 'screenshot' || (!nativeSessionId && !displayStream)) {
+          captureReady.value = false;
+          backgroundHidden.value = true;
+          resetState();
+          if (!backgroundPreparing) void host.closeWindow().catch(() => {});
+        }
+      }
       const releasedUrl = [screenshotResource.current, nativePreviewResource.current].find((resource) => resource?.resourceId === event.resourceId)?.resourceUrl;
       screenshotResource.release(event.resourceId);
       nativePreviewResource.release(event.resourceId);
@@ -1838,15 +1908,16 @@ async function prepareBackground() {
     try {
       const initial = await prepareCaptureEntry<InitPayload>(host, props.initialMode, {
         async hide() {
+          captureReady.value = false;
           backgroundHidden.value = true;
+          resetState();
           await nextTick();
           await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
-        },
-        show() { if (!componentDisposed) backgroundHidden.value = false; }
+        }
       });
       await applyInitPayload(initial);
     } catch (error) {
-      if (!componentDisposed) message.error(String(error));
+      await failBackground(error);
     }
   })().finally(() => { backgroundPreparing = null; });
   return backgroundPreparing;
@@ -1854,6 +1925,8 @@ async function prepareBackground() {
 
 onUnmounted(() => {
   componentDisposed = true;
+  captureReady.value = false;
+  backgroundHidden.value = true;
   initRevision++;
   invalidateSourceSampler();
   screenshotResource.clear();

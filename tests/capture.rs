@@ -62,6 +62,73 @@ impl CaptureBackend for FakeCapture {
     }
 }
 
+struct PermissionCapture {
+    allowed: std::sync::atomic::AtomicBool,
+    backend: FakeCapture,
+}
+
+impl CaptureBackend for PermissionCapture {
+    fn ensure_access(&self) -> Result<(), CaptureBackendError> {
+        if self.allowed.load(std::sync::atomic::Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(CaptureBackendError::PermissionRequired)
+        }
+    }
+    fn wait_for_overlay_hidden(&self) -> Result<(), CaptureBackendError> {
+        self.backend.wait_for_overlay_hidden()
+    }
+    fn monitors(&self) -> Result<Vec<CaptureMonitor>, CaptureBackendError> {
+        self.backend.monitors()
+    }
+    fn capture_monitor(&self, monitor: &CaptureMonitor) -> Result<Vec<u8>, CaptureBackendError> {
+        self.backend.capture_monitor(monitor)
+    }
+    fn windows(&self, scale: f64) -> Result<Vec<RawWindow>, CaptureBackendError> {
+        self.backend.windows(scale)
+    }
+}
+
+#[test]
+fn denied_permission_short_circuits_capture_and_allows_retry_after_grant() {
+    let directory = tempfile::tempdir().unwrap();
+    let capture = Arc::new(PermissionCapture {
+        allowed: std::sync::atomic::AtomicBool::new(false),
+        backend: FakeCapture {
+            monitors: vec![monitor("primary", true)],
+            bytes: png_bytes(),
+            windows: Vec::new(),
+            calls: Mutex::new(Vec::new()),
+            error: None,
+        },
+    });
+    let service = build_service(
+        directory.path(),
+        capture.clone(),
+        Arc::new(FakeClipboard::default()),
+    );
+    let error = service
+        .request_at("image.capture.prepare", json!({"mode":"screenshot"}), 1_000)
+        .unwrap_err();
+    assert_eq!(error.code, "IMAGE_CAPTURE_PERMISSION_REQUIRED");
+    assert!(capture.backend.calls.lock().unwrap().is_empty());
+    assert_eq!(
+        service.take_events().unwrap(),
+        vec![json!({
+            "type":"image.capture.failed", "code":"IMAGE_CAPTURE_PERMISSION_REQUIRED", "message":error.message
+        })]
+    );
+    assert!(!error.message.contains(directory.path().to_str().unwrap()));
+    capture
+        .allowed
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(!prepare(&service, 2_000).is_empty());
+    assert_eq!(
+        capture.backend.calls.lock().unwrap().as_slice(),
+        ["settle", "monitors", "capture", "windows"]
+    );
+}
+
 #[derive(Default)]
 struct FakeClipboard {
     images: Mutex<Vec<ClipboardImage>>,

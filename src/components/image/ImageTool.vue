@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, provide, ref, watch } from 'vue';
-import { NTabs, NTabPane } from 'naive-ui';
+import { onMounted, onUnmounted, provide, ref, watch } from 'vue';
+import { NTabs, NTabPane, useMessage } from 'naive-ui';
 import CapturePane from './CapturePane.vue';
 import CompressPane from './CompressPane.vue';
 import ConvertPane from './ConvertPane.vue';
@@ -8,8 +8,18 @@ import ExifPane from './ExifPane.vue';
 import AnnotatePane from './AnnotatePane.vue';
 import OcrPane from './OcrPane.vue';
 import { useRequestedTab } from './appState';
+import { host } from '@runtime-host';
+import { captureFailureMessage } from '../../frontend/uiLifecycle';
 
 const tab = ref('capture');
+const message = useMessage();
+let removeEvents: (() => void) | undefined;
+onMounted(() => {
+  removeEvents = host.onEvent((event) => {
+    if (event.type === 'image.capture.failed') message.error(captureFailureMessage(event), { duration: 10000 });
+  });
+});
+onUnmounted(() => removeEvents?.());
 
 function switchTab(name: string) {
   tab.value = name;

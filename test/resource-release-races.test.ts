@@ -49,17 +49,24 @@ describe('terminal resource release', () => {
   it.each(['release', 'replacement'] as const)('does not repopulate a mosaic sampler after %s while its image is loading', async (action) => {
     const { context } = installBrowserStubs();
     let loaded!: () => void;
+    const view = setupComponent('../src/components/image/CaptureOverlay.vue');
+    await view.mount();
     vi.stubGlobal('Image', class {
       crossOrigin = ''; naturalWidth = 800; naturalHeight = 600;
       set onload(callback: () => void) { loaded = callback; }
       set onerror(_callback: () => void) {}
       set src(_value: string) {}
     });
-    const view = setupComponent('../src/components/image/CaptureOverlay.vue');
-    await view.mount();
     const sampling = view.state.ensureSourceSampler();
+    const sampleLoaded = loaded;
     if (action === 'release') view.emit({ type: 'image.resource.release', resourceId: 'background' });
-    else await view.state.applyInitPayload({ ...initialCapture, resourceId: 'new', resourceUrl: 'trusted:new' });
+    else {
+      const applying = view.state.applyInitPayload({ ...initialCapture, resourceId: 'new', resourceUrl: 'trusted:new' });
+      await vi.waitFor(() => expect(view.state.screenshotResource.current?.resourceId).toBe('new'));
+      loaded();
+      await applying;
+      loaded = sampleLoaded;
+    }
     loaded();
     expect(await sampling).toBeNull();
     expect(view.state.sourceCtx).toBeNull();
