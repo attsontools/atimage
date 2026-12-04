@@ -8,6 +8,46 @@ export interface CaptureRegion extends CaptureSize {
   y: number;
 }
 
+export interface CaptureSelectionMapping {
+  region: CaptureRegion;
+  scaleX: number;
+  scaleY: number;
+  strokeScale: number;
+}
+
+function isPositiveFiniteSize(size: CaptureSize): boolean {
+  return Number.isFinite(size.width)
+    && Number.isFinite(size.height)
+    && size.width > 0
+    && size.height > 0;
+}
+
+export function mapCaptureSelection(
+  selection: CaptureRegion,
+  viewport: CaptureSize,
+  source: CaptureSize
+): CaptureSelectionMapping {
+  if (!isPositiveFiniteSize(viewport) || !isPositiveFiniteSize(source)) {
+    throw new Error('捕获源尺寸无效');
+  }
+  const scaleX = source.width / viewport.width;
+  const scaleY = source.height / viewport.height;
+  const viewportLeft = Math.max(0, Math.min(viewport.width, selection.x));
+  const viewportTop = Math.max(0, Math.min(viewport.height, selection.y));
+  const viewportRight = Math.max(viewportLeft, Math.min(viewport.width, selection.x + selection.width));
+  const viewportBottom = Math.max(viewportTop, Math.min(viewport.height, selection.y + selection.height));
+  const left = Math.round(viewportLeft * scaleX);
+  const top = Math.round(viewportTop * scaleY);
+  const right = Math.round(viewportRight * scaleX);
+  const bottom = Math.round(viewportBottom * scaleY);
+  return {
+    region: { x: left, y: top, width: right - left, height: bottom - top },
+    scaleX,
+    scaleY,
+    strokeScale: Math.sqrt(scaleX * scaleY)
+  };
+}
+
 function ceilInward(value: number): number {
   return Math.max(0, Math.ceil(value - 1e-7));
 }

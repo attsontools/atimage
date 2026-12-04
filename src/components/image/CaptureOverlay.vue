@@ -7,6 +7,7 @@ import { createRecordingUpload } from '../../frontend/recordingUpload';
 import { captureFailureMessage, createResourceSlot, prepareCaptureEntry } from '../../frontend/uiLifecycle';
 import {
   expandCaptureInputRegion,
+  mapCaptureSelection,
   mapSelectionToSource,
   positionCaptureToolbar,
   scaleRecordingRegion,
@@ -122,7 +123,8 @@ const viewportH = ref(1);
 const usableViewportH = ref(1);
 const backendUsableHeightRatio = ref(1);
 const coversSystemUi = ref(false);
-const scale = ref(1);
+const backgroundW = ref(0);
+const backgroundH = ref(0);
 const message = useMessage();
 const ocrState = ref(initialCaptureOcrState());
 const ocrAvailable = ref(false);
@@ -145,6 +147,7 @@ function updateViewportMetrics() {
     browserUsableHeight,
     viewportH.value * backendUsableHeightRatio.value
   );
+  if (captureReady.value && selection.value) requestAnimationFrame(setupCanvas);
 }
 
 const selection = ref<Rect | null>(null);
@@ -244,12 +247,17 @@ async function sampleMosaicBlock(canvasX: number, canvasY: number): Promise<Mosa
   const generation = sourceSamplerGeneration;
   const ctx = await ensureSourceSampler();
   if (!ctx || !selection.value || componentDisposed || generation !== sourceSamplerGeneration) return null;
-  const s = scale.value;
+  const mapping = mapCaptureSelection(
+    { x: selection.value.x, y: selection.value.y, width: selection.value.w, height: selection.value.h },
+    { width: viewportW.value, height: viewportH.value },
+    { width: ctx.canvas.width, height: ctx.canvas.height }
+  );
   const size = mosaicBlockSize.value;
-  const sourceX = Math.round(selection.value.x * s + canvasX);
-  const sourceY = Math.round(selection.value.y * s + canvasY);
-  const w = size;
-  const h = size;
+  const sourceX = mapping.region.x + Math.round(canvasX);
+  const sourceY = mapping.region.y + Math.round(canvasY);
+  const w = Math.min(size, mapping.region.x + mapping.region.width - sourceX);
+  const h = Math.min(size, mapping.region.y + mapping.region.height - sourceY);
+  if (w <= 0 || h <= 0) return null;
   try {
     const data = ctx.getImageData(sourceX, sourceY, Math.max(1, w), Math.max(1, h)).data;
     let r = 0, g = 0, b = 0, n = 0;
@@ -362,8 +370,19 @@ const sourceHint = computed(() => {
 function enterRegionSelection() {
   recordingState.value = 'selecting-region';
   recordingError.value = '';
-  sourceW.value = Math.max(1, Math.round(viewportW.value * scale.value));
-  sourceH.value = Math.max(1, Math.round(viewportH.value * scale.value));
+  sourceW.value = backgroundW.value;
+  sourceH.value = backgroundH.value;
+}
+
+function currentSelectionMapping(sel: Rect) {
+  const source = captureMode.value === 'screenshot'
+    ? { width: backgroundW.value, height: backgroundH.value }
+    : { width: sourceW.value, height: sourceH.value };
+  return mapCaptureSelection(
+    { x: sel.x, y: sel.y, width: sel.w, height: sel.h },
+    { width: viewportW.value, height: viewportH.value },
+    source
+  );
 }
 
 const previewRect = computed<Rect | null>(() => {
@@ -473,8 +492,9 @@ function setupCanvas() {
   const canvas = canvasRef.value;
   const sel = selection.value;
   if (!canvas || !sel) return;
-  canvas.width = Math.round(sel.w * scale.value);
-  canvas.height = Math.round(sel.h * scale.value);
+  const mapping = currentSelectionMapping(sel);
+  canvas.width = mapping.region.width;
+  canvas.height = mapping.region.height;
   redraw();
 }
 
@@ -781,7 +801,9 @@ function redraw() {
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  const s = scale.value;
+  const sel = selection.value;
+  if (!sel) return;
+  const s = currentSelectionMapping(sel).strokeScale;
   for (const shape of shapes.value) {
     drawShape(ctx, shape, s);
   }
@@ -929,11 +951,6 @@ async function composeCanvas(includeAnnotations = true): Promise<HTMLCanvasEleme
   const source = bgSrc.value;
   const sel = selection.value;
   if (!sel) return null;
-  const out = document.createElement('canvas');
-  out.width = Math.round(sel.w * scale.value);
-  out.height = Math.round(sel.h * scale.value);
-  const ctx = out.getContext('2d');
-  if (!ctx) return null;
   const img = new Image();
   img.crossOrigin = 'anonymous';
   await new Promise<void>((resolve, reject) => {
@@ -942,12 +959,22 @@ async function composeCanvas(includeAnnotations = true): Promise<HTMLCanvasEleme
     img.src = source;
   });
   if (!captureReady.value || revision !== initRevision || source !== bgSrc.value) return null;
+  const mapping = mapCaptureSelection(
+    { x: sel.x, y: sel.y, width: sel.w, height: sel.h },
+    { width: viewportW.value, height: viewportH.value },
+    { width: img.naturalWidth, height: img.naturalHeight }
+  );
+  const out = document.createElement('canvas');
+  out.width = mapping.region.width;
+  out.height = mapping.region.height;
+  const ctx = out.getContext('2d');
+  if (!ctx) return null;
   ctx.drawImage(
     img,
-    sel.x * scale.value,
-    sel.y * scale.value,
-    sel.w * scale.value,
-    sel.h * scale.value,
+    mapping.region.x,
+    mapping.region.y,
+    mapping.region.width,
+    mapping.region.height,
     0,
     0,
     out.width,
@@ -955,7 +982,7 @@ async function composeCanvas(includeAnnotations = true): Promise<HTMLCanvasEleme
   );
   if (includeAnnotations) {
     for (const shape of shapes.value) {
-      drawShape(ctx, shape, scale.value);
+      drawShape(ctx, shape, mapping.strokeScale);
     }
   }
   return out;
@@ -1740,13 +1767,16 @@ async function applyInitPayload(payload: InitPayload) {
   if (payload.resourceId === currentInitRequestId && captureReady.value) {
     if (screenshotResource.current?.resourceUrl !== payload.resourceUrl) {
       const revision = ++initRevision;
+      let size: { width: number; height: number };
       try {
-        await loadBackground(payload.resourceUrl);
+        size = await loadBackground(payload.resourceUrl);
       } catch (error) {
         if (!componentDisposed && revision === initRevision) throw error;
         return;
       }
       if (componentDisposed || revision !== initRevision || !screenshotResource.replace(payload)) return;
+      backgroundW.value = size.width;
+      backgroundH.value = size.height;
       screenshotBgSrc.value = payload.resourceUrl;
       if (!nativeSessionId) bgSrc.value = payload.resourceUrl;
       invalidateSourceSampler();
@@ -1760,13 +1790,16 @@ async function applyInitPayload(payload: InitPayload) {
   resetState();
   await cleanupRecordingSource();
   if (componentDisposed || revision !== initRevision || !screenshotResource.replace(payload)) return;
+  let size: { width: number; height: number };
   try {
-    await loadBackground(payload.resourceUrl);
+    size = await loadBackground(payload.resourceUrl);
   } catch (error) {
     if (!componentDisposed && revision === initRevision) throw error;
     return;
   }
   if (componentDisposed || revision !== initRevision || screenshotResource.isReleased(payload.resourceId)) return;
+  backgroundW.value = size.width;
+  backgroundH.value = size.height;
   invalidateSourceSampler();
   screenshotBgSrc.value = payload.resourceUrl;
   bgSrc.value = screenshotBgSrc.value;
@@ -1780,7 +1813,6 @@ async function applyInitPayload(payload: InitPayload) {
   await nextTick();
   if (componentDisposed || revision !== initRevision || screenshotResource.isReleased(payload.resourceId)) return;
   updateViewportMetrics();
-  scale.value = payload.scaleFactor;
   windowList.value = payload.windows ?? [];
   captureMode.value = props.initialMode;
   recordingOptions.value = payload.recordingOptions ?? recordingOptions.value;
@@ -1796,7 +1828,7 @@ async function applyInitPayload(payload: InitPayload) {
   backgroundHidden.value = false;
 }
 
-function loadBackground(url: string): Promise<void> {
+function loadBackground(url: string): Promise<{ width: number; height: number }> {
   return new Promise((resolve, reject) => {
     const image = new Image();
     const timer = setTimeout(() => finish(new Error('IMAGE_CAPTURE_BACKGROUND_UNAVAILABLE')), 10000);
@@ -1804,7 +1836,8 @@ function loadBackground(url: string): Promise<void> {
       clearTimeout(timer);
       image.onload = null;
       image.onerror = null;
-      if (error) reject(error); else resolve();
+      if (error) reject(error);
+      else resolve({ width: image.naturalWidth, height: image.naturalHeight });
     }
     image.onload = () => finish(image.naturalWidth > 0 && image.naturalHeight > 0 ? undefined : new Error('IMAGE_CAPTURE_BACKGROUND_UNAVAILABLE'));
     image.onerror = () => finish(new Error('IMAGE_CAPTURE_BACKGROUND_UNAVAILABLE'));
@@ -1822,6 +1855,8 @@ async function failBackground(error: unknown) {
   screenshotResource.clear();
   screenshotBgSrc.value = '';
   bgSrc.value = '';
+  backgroundW.value = 0;
+  backgroundH.value = 0;
   invalidateSourceSampler();
   resetState();
   message.error(captureFailureMessage(error), { duration: 10000 });

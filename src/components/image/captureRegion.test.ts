@@ -1,10 +1,66 @@
 import { describe, expect, it } from 'vitest';
 import {
   expandCaptureInputRegion,
+  mapCaptureSelection,
   mapSelectionToSource,
   positionCaptureToolbar,
   scaleRecordingRegion
 } from './captureRegion';
+
+describe('mapCaptureSelection', () => {
+  it('uses the loaded frame dimensions instead of the reported display scale', () => {
+    const reportedScaleFactor = 0.4444;
+
+    expect(mapCaptureSelection(
+      { x: 120, y: 80, width: 952, height: 473 },
+      { width: 1920, height: 1080 },
+      { width: 1920, height: 1080 }
+    )).toEqual({
+      region: { x: 120, y: 80, width: 952, height: 473 },
+      scaleX: 1,
+      scaleY: 1,
+      strokeScale: 1
+    });
+    expect({
+      width: Math.round(952 * reportedScaleFactor),
+      height: Math.round(473 * reportedScaleFactor)
+    }).toEqual({ width: 423, height: 210 });
+  });
+
+  it('clamps the crop to the loaded frame bounds', () => {
+    expect(mapCaptureSelection(
+      { x: -20, y: 450, width: 1100, height: 100 },
+      { width: 1000, height: 500 },
+      { width: 1920, height: 1080 }
+    ).region).toEqual({ x: 0, y: 972, width: 1920, height: 108 });
+  });
+
+  it('maps horizontal and vertical source ratios independently', () => {
+    expect(mapCaptureSelection(
+      { x: 10, y: 20, width: 300, height: 100 },
+      { width: 1000, height: 500 },
+      { width: 2000, height: 1500 }
+    )).toEqual({
+      region: { x: 20, y: 60, width: 600, height: 300 },
+      scaleX: 2,
+      scaleY: 3,
+      strokeScale: Math.sqrt(6)
+    });
+  });
+
+  it('rejects invalid viewport or source dimensions', () => {
+    expect(() => mapCaptureSelection(
+      { x: 0, y: 0, width: 10, height: 10 },
+      { width: 0, height: 500 },
+      { width: 1920, height: 1080 }
+    )).toThrow('捕获源尺寸无效');
+    expect(() => mapCaptureSelection(
+      { x: 0, y: 0, width: 10, height: 10 },
+      { width: 1000, height: 500 },
+      { width: Number.NaN, height: 1080 }
+    )).toThrow('捕获源尺寸无效');
+  });
+});
 
 describe('mapSelectionToSource', () => {
   it('maps CSS coordinates to source pixels and shrinks dimensions to even values', () => {

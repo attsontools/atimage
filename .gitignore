@@ -11,3 +11,13 @@ src-tauri/binaries/*
 runtimes/
 .runtime-build/
 .superpowers/
+# === AI workflow temporary artifacts ===
+docs/tasks/
+# --- Legacy paths remain ignored; new task artifacts belong under docs/tasks/ ---
+.workflow-plan/
+docs/brainstorm/drafts/
+docs/brainstorm/notes/
+docs/superpowers/
+.claude/settings.local.json
+*.local
+*.local.*
