@@ -21,6 +21,63 @@ function assertBlocked(view: ReturnType<typeof setupComponent>) {
 }
 
 describe('capture readiness', () => {
+  it('composes the complete selected area from the loaded frame dimensions', async () => {
+    const context = { clearRect: vi.fn(), drawImage: vi.fn() };
+    vi.stubGlobal('Image', class {
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      crossOrigin = '';
+      naturalWidth = 1920;
+      naturalHeight = 1080;
+      set src(_value: string) { queueMicrotask(() => this.onload?.()); }
+    });
+    vi.stubGlobal('window', {
+      innerWidth: 1920,
+      innerHeight: 1080,
+      screen: { availTop: 0, availHeight: 1080 },
+      screenY: 0,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn()
+    });
+    vi.stubGlobal('document', {
+      createElement: vi.fn(() => ({ width: 0, height: 0, getContext: () => context }))
+    });
+    vi.stubGlobal('requestAnimationFrame', (callback: () => void) => setTimeout(callback, 0));
+    vi.stubGlobal('cancelAnimationFrame', (id: ReturnType<typeof setTimeout>) => clearTimeout(id));
+    const view = setupComponent('../src/components/image/CaptureOverlay.vue', {
+      request: vi.fn(async (method) => {
+        if (method === 'image.capture.prepare') {
+          return {
+            ...initialCapture,
+            screenWidth: 1920,
+            screenHeight: 1080,
+            scaleFactor: 0.4444
+          };
+        }
+        if (method === 'image.capture.capabilities') return { ocr: false };
+        if (method === 'image.recording.capabilities') {
+          return { supported: false, systemAudioSupported: true, microphoneSupported: true, windowSupported: true };
+        }
+        return {};
+      }) as ImageHost['request']
+    });
+
+    await view.mount();
+    view.state.captureMode.value = 'screenshot';
+    view.state.selection.value = { x: 120, y: 80, w: 952, h: 473 };
+    const annotationCanvas = { width: 0, height: 0, getContext: () => context };
+    view.state.canvasRef.value = annotationCanvas;
+    view.state.setupCanvas();
+    const canvas = await view.state.composeCanvas(false);
+
+    expect(annotationCanvas).toMatchObject({ width: 952, height: 473 });
+    expect(canvas).toMatchObject({ width: 952, height: 473 });
+    expect(context.drawImage).toHaveBeenCalledWith(
+      expect.anything(), 120, 80, 952, 473, 0, 0, 952, 473
+    );
+    view.unmount();
+  });
+
   it('keeps selection and export disabled until desktop pixels load', async () => {
     installBrowserStubs();
     const images = controllableImage();
