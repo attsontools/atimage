@@ -66,8 +66,8 @@ export function createStandaloneHost(
     async setInputRegion(region) {
       await dependencies.invoke('image_set_input_region', { region });
     },
-    async closeWindow() {
-      await dependencies.invoke('image_close_window');
+    async closeWindow(options) {
+      await dependencies.invoke('image_close_window', { retain: options?.retain === true });
     },
     onEvent(listener) {
       const removeListener = events.subscribe(listener);

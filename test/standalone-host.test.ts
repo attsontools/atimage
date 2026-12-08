@@ -40,6 +40,20 @@ describe('standalone image host', () => {
     });
   });
 
+  it('passes the retained close intent to the native window command', async () => {
+    const invoke = vi.fn(async () => undefined);
+    const host = createStandaloneHost({
+      invoke,
+      listen: vi.fn(async () => () => undefined),
+      open: vi.fn(async () => null),
+      save: vi.fn(async () => null)
+    });
+
+    await host.closeWindow({ retain: true });
+
+    expect(invoke).toHaveBeenCalledWith('image_close_window', { retain: true });
+  });
+
   it('uses native dialogs and opaque selection grants', async () => {
     const invoke = vi.fn(async (command: string) => {
       if (command === 'image_pick_files') return [{ token: 'opaque-file', name: 'a.png', mime: 'image/png' }];

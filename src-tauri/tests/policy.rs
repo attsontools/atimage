@@ -1,5 +1,6 @@
 use atimage_desktop::policy::{
-    auxiliary, shortcut_entries, validate_control, validate_size, ResourceSessions,
+    auxiliary, close_action, shortcut_entries, validate_control, validate_size, CloseAction,
+    ResourceSessions,
 };
 use serde_json::json;
 
@@ -50,6 +51,17 @@ fn auxiliary_windows_and_controls_are_constrained() {
     assert!(validate_size(0.0, 100.0).is_err());
     assert!(validate_size(f64::NAN, 100.0).is_err());
     assert!(validate_size(100_000.0, 100.0).is_err());
+}
+
+#[test]
+fn capture_overlay_is_hidden_for_reuse_while_other_windows_are_destroyed() {
+    assert_eq!(close_action("capture-overlay", true), CloseAction::Hide);
+    assert_eq!(close_action("capture-overlay", false), CloseAction::Destroy);
+    assert_eq!(
+        close_action("recording-overlay", true),
+        CloseAction::Destroy
+    );
+    assert_eq!(close_action("pin-123", true), CloseAction::Destroy);
 }
 
 #[test]

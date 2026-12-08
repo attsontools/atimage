@@ -1,0 +1,20 @@
+# Capture Overlay
+
+## Lifecycle
+
+- Screenshot completion or cancellation makes the overlay hidden and non-interactive before asking the host to close it.
+- Screenshot mode requests a retained close. The standalone shell retains only `capture-overlay`; the Plugin Adapter maps the request to `host.ui.close({ retain: true })`.
+- Recording mode, pin windows, failed capture cleanup, application shutdown, and ordinary close paths destroy their windows.
+- When an older plugin host rejects `retain` with `HOST_INVALID_PARAMS`, the Plugin Adapter retries the ordinary close contract. Other close failures propagate so the overlay can restore its prior visible and interactive state.
+
+## Reuse
+
+- Reopening a retained overlay refreshes the current monitor geometry and resets the input region before showing or focusing it.
+- Activation failure hides a reused window again.
+- The frontend remains hidden and non-interactive until a fresh capture resource has loaded. Released or stale resources cannot restore the previous background.
+- Application disable, uninstall, upgrade, rollback, exit, or resource/session cleanup destroys retained plugin windows and revokes their sessions.
+
+## Compatibility
+
+- `ImageHost.closeWindow` accepts optional `{ retain?: boolean }`; omission and `false` preserve ordinary destructive close behavior.
+- Retention does not change screenshot shortcuts, selection, annotation, copy, save, pin, recording, image service methods, permissions, or persistent data.

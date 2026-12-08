@@ -1065,8 +1065,7 @@ async function saveToFile() {
     message.error(`保存失败：${String(err)}`);
     return;
   }
-  await host.closeWindow().catch(() => {});
-  resetState();
+  await closeOverlayWindow().catch(() => {});
 }
 
 function setRecordingState(event: Parameters<typeof nextRecordingState>[1]) {
@@ -1433,7 +1432,7 @@ async function finishWebRecording(upload: ReturnType<typeof createRecordingUploa
 async function presentRecording(saved: RecordingSaved, extension: 'webm' | 'mp4') {
   void saved;
   void extension;
-  await host.closeWindow();
+  await closeOverlayWindow();
 }
 
 async function waitForRecordingOverlayToClear() {
@@ -1654,8 +1653,22 @@ async function syncOverlayInputRegion(restrictToControls: boolean) {
 async function cancel() {
   ocrState.value = nextCaptureOcrState(ocrState.value, { type: 'reset' });
   if (captureMode.value === 'recording') await cleanupRecordingSource();
-  await host.closeWindow().catch(() => {});
-  resetState();
+  await closeOverlayWindow().catch(() => {});
+}
+
+async function closeOverlayWindow() {
+  const previousReady = captureReady.value;
+  const previousHidden = backgroundHidden.value;
+  captureReady.value = false;
+  backgroundHidden.value = true;
+  try {
+    await host.closeWindow({ retain: captureMode.value === 'screenshot' });
+    resetState();
+  } catch (error) {
+    captureReady.value = previousReady;
+    backgroundHidden.value = previousHidden;
+    throw error;
+  }
 }
 
 function resetState() {
@@ -1693,8 +1706,7 @@ async function confirm() {
     message.error(`提交失败：${String(err)}`);
     return;
   }
-  await host.closeWindow().catch(() => {});
-  resetState();
+  await closeOverlayWindow().catch(() => {});
 }
 
 async function pinIt() {
@@ -1711,8 +1723,7 @@ async function pinIt() {
     message.error(`钉图失败：${String(err)}`);
     return;
   }
-  await host.closeWindow().catch(() => {});
-  resetState();
+  await closeOverlayWindow().catch(() => {});
 }
 
 function onKeydown(event: KeyboardEvent) {

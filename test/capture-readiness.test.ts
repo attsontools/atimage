@@ -21,6 +21,94 @@ function assertBlocked(view: ReturnType<typeof setupComponent>) {
 }
 
 describe('capture readiness', () => {
+  it('makes a reusable screenshot overlay inert before asking the host to close it', async () => {
+    installBrowserStubs();
+    let view!: ReturnType<typeof setupComponent>;
+    let stateAtClose: { hidden: boolean; ready: boolean; selecting: boolean } | undefined;
+    const closeWindow = vi.fn(async () => {
+      stateAtClose = {
+        hidden: view.state.backgroundHidden.value,
+        ready: view.state.captureReady.value,
+        selecting: view.state.overlaySelectingEnabled.value
+      };
+    });
+    view = setupComponent('../src/components/image/CaptureOverlay.vue', { closeWindow });
+    await view.mount();
+    view.state.captureMode.value = 'screenshot';
+
+    await view.state.cancel();
+
+    expect(closeWindow).toHaveBeenCalledOnce();
+    expect(closeWindow).toHaveBeenCalledWith({ retain: true });
+    expect(stateAtClose).toEqual({ hidden: true, ready: false, selecting: false });
+    view.unmount();
+  });
+
+  it('does not retain the shared overlay when it closes in recording mode', async () => {
+    installBrowserStubs();
+    const view = setupComponent('../src/components/image/CaptureOverlay.vue');
+    await view.mount();
+    view.state.captureMode.value = 'recording';
+
+    await view.state.closeOverlayWindow();
+
+    expect(view.host.closeWindow).toHaveBeenCalledWith({ retain: false });
+    view.unmount();
+  });
+
+  it('restores the screenshot overlay when the host cannot hide it', async () => {
+    installBrowserStubs();
+    const view = setupComponent('../src/components/image/CaptureOverlay.vue', {
+      closeWindow: vi.fn(async () => { throw new Error('hide failed'); })
+    });
+    await view.mount();
+    view.state.captureMode.value = 'screenshot';
+    view.state.selection.value = { x: 10, y: 20, w: 300, h: 200 };
+
+    await view.state.cancel();
+
+    expect(view.state.backgroundHidden.value).toBe(false);
+    expect(view.state.captureReady.value).toBe(true);
+    expect(view.state.overlaySelectingEnabled.value).toBe(true);
+    expect(view.state.selection.value).toEqual({ x: 10, y: 20, w: 300, h: 200 });
+    view.unmount();
+  });
+
+  it('loads a fresh background before a reused screenshot overlay becomes interactive', async () => {
+    installBrowserStubs();
+    const images = controllableImage();
+    const nextCapture = deferred<typeof initialCapture>();
+    let prepareCount = 0;
+    const view = setupComponent('../src/components/image/CaptureOverlay.vue', {
+      request: vi.fn(async (method) => {
+        if (method === 'image.capture.prepare') {
+          prepareCount += 1;
+          return prepareCount === 1 ? initialCapture : nextCapture.promise;
+        }
+        return {};
+      }) as ImageHost['request']
+    });
+    const mounting = view.mount();
+    await vi.waitFor(() => expect(images).toHaveLength(1));
+    images[0]!.onload!();
+    await mounting;
+    view.state.captureMode.value = 'screenshot';
+    await view.state.cancel();
+    assertBlocked(view);
+
+    view.emit({ type: 'image.capture.activated', payload: { source: 'globalShortcut' } });
+    await vi.waitFor(() => expect(prepareCount).toBe(2));
+    assertBlocked(view);
+    nextCapture.resolve({ ...initialCapture, resourceId: 'fresh', resourceUrl: 'trusted:fresh' });
+    await vi.waitFor(() => expect(images).toHaveLength(2));
+    assertBlocked(view);
+    images[1]!.onload!();
+    await vi.waitFor(() => expect(view.state.captureReady.value).toBe(true));
+    expect(view.state.bgSrc.value).toBe('trusted:fresh');
+    expect(view.state.backgroundHidden.value).toBe(false);
+    view.unmount();
+  });
+
   it('composes the complete selected area from the loaded frame dimensions', async () => {
     const context = { clearRect: vi.fn(), drawImage: vi.fn() };
     vi.stubGlobal('Image', class {

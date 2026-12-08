@@ -33,6 +33,20 @@ pub struct Auxiliary {
     pub overlay: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseAction {
+    Hide,
+    Destroy,
+}
+
+pub fn close_action(label: &str, retain: bool) -> CloseAction {
+    if label == "capture-overlay" && retain {
+        CloseAction::Hide
+    } else {
+        CloseAction::Destroy
+    }
+}
+
 pub fn auxiliary(id: &str, payload: &Value) -> Result<Auxiliary> {
     let object = payload.as_object().ok_or_else(policy_error)?;
     match id {

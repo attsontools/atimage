@@ -78,7 +78,7 @@ export interface ImageHost {
   resizeWindow(size: { width: number; height: number }): Promise<void>;
   startWindowDrag(): Promise<void>;
   setInputRegion(region: InputRegion | null): Promise<void>;
-  closeWindow(): Promise<void>;
+  closeWindow(options?: { retain?: boolean }): Promise<void>;
   onEvent(listener: (event: ImageEvent) => void): () => void;
   dispose(): Promise<void>;
 }
