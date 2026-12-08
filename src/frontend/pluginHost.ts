@@ -119,8 +119,14 @@ export function createPluginHost(
     async setInputRegion(region) {
       await requireConnection().call('host.ui.setInputRegion', { region });
     },
-    async closeWindow() {
-      await requireConnection().call('host.ui.close', {});
+    async closeWindow(options) {
+      const retain = options?.retain === true;
+      try {
+        await requireConnection().call('host.ui.close', retain ? { retain: true } : {});
+      } catch (error) {
+        if (!retain || !hasErrorCode(error, 'HOST_INVALID_PARAMS')) throw error;
+        await requireConnection().call('host.ui.close', {});
+      }
     },
     onEvent(listener) {
       requireConnection();
@@ -148,6 +154,10 @@ export function createPluginHost(
 function asRecord(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) invalidResponse();
   return value as Record<string, unknown>;
+}
+
+function hasErrorCode(error: unknown, code: string): boolean {
+  return !!error && typeof error === 'object' && 'code' in error && error.code === code;
 }
 
 function parseNamedToken(value: Record<string, unknown>): PickedDirectory {

@@ -157,26 +157,123 @@ impl ShortcutRegistrar for AppRegistrar<'_> {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct OverlayGeometry {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+trait ReusableOverlay {
+    fn set_position(&mut self, x: f64, y: f64) -> Result<()>;
+    fn set_size(&mut self, width: f64, height: f64) -> Result<()>;
+    fn reset_input_region(&mut self) -> Result<()>;
+    fn show(&mut self) -> Result<()>;
+    fn hide(&mut self) -> Result<()>;
+    fn focus(&mut self) -> Result<()>;
+    fn emit(&mut self, event: &str, payload: &Value) -> Result<()>;
+}
+
+impl ReusableOverlay for WebviewWindow {
+    fn set_position(&mut self, x: f64, y: f64) -> Result<()> {
+        WebviewWindow::set_position(self, tauri::LogicalPosition::new(x, y))
+            .map_err(|_| policy_error())
+    }
+
+    fn set_size(&mut self, width: f64, height: f64) -> Result<()> {
+        WebviewWindow::set_size(self, tauri::LogicalSize::new(width, height))
+            .map_err(|_| policy_error())
+    }
+
+    fn reset_input_region(&mut self) -> Result<()> {
+        self.set_ignore_cursor_events(false)
+            .map_err(|_| policy_error())
+    }
+
+    fn show(&mut self) -> Result<()> {
+        WebviewWindow::show(self).map_err(|_| policy_error())
+    }
+
+    fn hide(&mut self) -> Result<()> {
+        WebviewWindow::hide(self).map_err(|_| policy_error())
+    }
+
+    fn focus(&mut self) -> Result<()> {
+        WebviewWindow::set_focus(self).map_err(|_| policy_error())
+    }
+
+    fn emit(&mut self, event: &str, payload: &Value) -> Result<()> {
+        Emitter::emit(
+            self,
+            "image://event",
+            json!({"type":event,"payload":payload}),
+        )
+        .map_err(|_| policy_error())
+    }
+}
+
+fn overlay_geometry(app: &AppHandle) -> Result<Option<OverlayGeometry>> {
+    Ok(app
+        .primary_monitor()
+        .map_err(|_| policy_error())?
+        .map(|monitor| {
+            let scale = monitor.scale_factor();
+            let position = monitor.position();
+            let size = monitor.size();
+            OverlayGeometry {
+                x: f64::from(position.x) / scale,
+                y: f64::from(position.y) / scale,
+                width: f64::from(size.width) / scale,
+                height: f64::from(size.height) / scale,
+            }
+        }))
+}
+
+fn activate_reused_overlay(
+    window: &mut impl ReusableOverlay,
+    geometry: Option<OverlayGeometry>,
+    event_type: &str,
+    payload: &Value,
+) -> Result<()> {
+    if let Some(geometry) = geometry {
+        window.set_position(geometry.x, geometry.y)?;
+        window.set_size(geometry.width, geometry.height)?;
+    }
+    window.reset_input_region()?;
+    window.show()?;
+    let activation = (|| {
+        window.focus()?;
+        window.emit("image.window.activated", payload)?;
+        window.emit(event_type, payload)
+    })();
+    if activation.is_err() {
+        let _ = window.hide();
+    }
+    activation
+}
+
 fn open_auxiliary(app: &AppHandle, id: &str, payload: Value) -> Result<()> {
     let spec = auxiliary(id, &payload)?;
+    let state = app.state::<DesktopService>();
     if spec.overlay {
-        if let Some(window) = app.get_webview_window(id) {
-            let _ = window.show();
-            let _ = window.set_focus();
-            let _ = window.emit(
-                "image://event",
-                json!({"type":"image.window.activated","payload":payload}),
-            );
+        if let Some(mut window) = app.get_webview_window(id) {
+            state
+                .input_regions
+                .lock()
+                .map_err(|_| policy_error())?
+                .remove(id);
             let event_type = if id == "capture-overlay" {
                 "image.capture.activated"
             } else {
                 "image.recording.toggle"
             };
-            let _ = window.emit(
-                "image://event",
-                json!({"type":event_type,"payload":payload}),
+            return activate_reused_overlay(
+                &mut window,
+                overlay_geometry(app)?,
+                event_type,
+                &payload,
             );
-            return Ok(());
         }
     }
     let label = if spec.overlay {
@@ -184,7 +281,6 @@ fn open_auxiliary(app: &AppHandle, id: &str, payload: Value) -> Result<()> {
     } else {
         format!("pin-{}", uuid::Uuid::new_v4())
     };
-    let state = app.state::<DesktopService>();
     state
         .payloads
         .lock()
@@ -202,16 +298,10 @@ fn open_auxiliary(app: &AppHandle, id: &str, payload: Value) -> Result<()> {
             .max_inner_size(4096.0, 4096.0);
     }
     if spec.overlay {
-        if let Some(monitor) = app.primary_monitor().map_err(|_| policy_error())? {
-            let scale = monitor.scale_factor();
-            let position = monitor.position();
-            let size = monitor.size();
+        if let Some(geometry) = overlay_geometry(app)? {
             builder = builder
-                .position(f64::from(position.x) / scale, f64::from(position.y) / scale)
-                .inner_size(
-                    f64::from(size.width) / scale,
-                    f64::from(size.height) / scale,
-                );
+                .position(geometry.x, geometry.y)
+                .inner_size(geometry.width, geometry.height);
         }
     } else {
         builder = builder.inner_size(480.0, 360.0);
@@ -411,9 +501,13 @@ fn image_start_window_drag(window: WebviewWindow) -> Result<()> {
     window.start_dragging().map_err(|_| policy_error())
 }
 #[tauri::command]
-fn image_close_window(window: WebviewWindow) -> Result<()> {
+fn image_close_window(window: WebviewWindow, retain: bool) -> Result<()> {
     validate_control(window.label(), "close")?;
-    window.close().map_err(|_| policy_error())
+    match policy::close_action(window.label(), retain) {
+        policy::CloseAction::Hide => window.hide(),
+        policy::CloseAction::Destroy => window.close(),
+    }
+    .map_err(|_| policy_error())
 }
 #[tauri::command]
 fn image_set_input_region(
@@ -747,6 +841,120 @@ fn service_executable(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TestOverlay {
+        calls: Vec<String>,
+        failing_event: Option<&'static str>,
+    }
+
+    impl Default for TestOverlay {
+        fn default() -> Self {
+            Self {
+                calls: Vec::new(),
+                failing_event: None,
+            }
+        }
+    }
+
+    impl ReusableOverlay for TestOverlay {
+        fn set_position(&mut self, x: f64, y: f64) -> Result<()> {
+            self.calls.push(format!("position:{x}:{y}"));
+            Ok(())
+        }
+
+        fn set_size(&mut self, width: f64, height: f64) -> Result<()> {
+            self.calls.push(format!("size:{width}:{height}"));
+            Ok(())
+        }
+
+        fn reset_input_region(&mut self) -> Result<()> {
+            self.calls.push("reset-input-region".into());
+            Ok(())
+        }
+
+        fn show(&mut self) -> Result<()> {
+            self.calls.push("show".into());
+            Ok(())
+        }
+
+        fn hide(&mut self) -> Result<()> {
+            self.calls.push("hide".into());
+            Ok(())
+        }
+
+        fn focus(&mut self) -> Result<()> {
+            self.calls.push("focus".into());
+            Ok(())
+        }
+
+        fn emit(&mut self, event: &str, _payload: &Value) -> Result<()> {
+            self.calls.push(format!("emit:{event}"));
+            if self.failing_event == Some(event) {
+                Err(policy_error())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    #[test]
+    fn reused_overlay_refreshes_current_monitor_geometry_before_activation() {
+        let mut overlay = TestOverlay::default();
+
+        activate_reused_overlay(
+            &mut overlay,
+            Some(OverlayGeometry {
+                x: -1280.0,
+                y: 0.0,
+                width: 1280.0,
+                height: 720.0,
+            }),
+            "image.capture.activated",
+            &json!({"source":"globalShortcut"}),
+        )
+        .unwrap();
+
+        assert_eq!(
+            overlay.calls,
+            [
+                "position:-1280:0",
+                "size:1280:720",
+                "reset-input-region",
+                "show",
+                "focus",
+                "emit:image.window.activated",
+                "emit:image.capture.activated",
+            ]
+        );
+    }
+
+    #[test]
+    fn reused_overlay_is_hidden_again_when_activation_fails() {
+        let mut overlay = TestOverlay {
+            calls: Vec::new(),
+            failing_event: Some("image.capture.activated"),
+        };
+
+        let result = activate_reused_overlay(
+            &mut overlay,
+            None,
+            "image.capture.activated",
+            &json!({"source":"globalShortcut"}),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(
+            overlay.calls,
+            [
+                "reset-input-region",
+                "show",
+                "focus",
+                "emit:image.window.activated",
+                "emit:image.capture.activated",
+                "hide",
+            ]
+        );
+    }
 
     #[test]
     fn resource_release_is_forwarded_after_the_service_resource_is_gone() {

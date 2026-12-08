@@ -109,6 +109,39 @@ describe('plugin image host', () => {
     expect(active.call).toHaveBeenCalledWith('host.ui.close', {});
   });
 
+  it('requests a retained close and falls back only when an old host rejects the parameter', async () => {
+    const active = connection({
+      call: vi.fn(async (method: string, params?: unknown) => {
+        if (method === 'host.ui.close' && typeof params === 'object' && params && 'retain' in params) {
+          throw { code: 'HOST_INVALID_PARAMS' };
+        }
+        return { ok: true };
+      })
+    });
+    const host = createPluginHost(async () => active);
+    await host.ready();
+
+    await host.closeWindow({ retain: true });
+
+    expect(active.call).toHaveBeenNthCalledWith(1, 'host.ui.close', { retain: true });
+    expect(active.call).toHaveBeenNthCalledWith(2, 'host.ui.close', {});
+  });
+
+  it('propagates retained close failures that are not old-host parameter errors', async () => {
+    const failure = { code: 'HOST_UI_WINDOW_HIDE_FAILED' };
+    const active = connection({
+      call: vi.fn(async (method: string) => {
+        if (method === 'host.ui.close') throw failure;
+        return { ok: true };
+      })
+    });
+    const host = createPluginHost(async () => active);
+    await host.ready();
+
+    await expect(host.closeWindow({ retain: true })).rejects.toBe(failure);
+    expect(active.call).toHaveBeenCalledTimes(1);
+  });
+
   it('delivers image events and rejects a missing capability', async () => {
     let notify: ((event: unknown) => void) | undefined;
     const active = connection({
