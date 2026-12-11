@@ -18,3 +18,9 @@
 
 - `ImageHost.closeWindow` accepts optional `{ retain?: boolean }`; omission and `false` preserve ordinary destructive close behavior.
 - Retention does not change screenshot shortcuts, selection, annotation, copy, save, pin, recording, image service methods, permissions, or persistent data.
+
+## Linux Clipboard
+
+- A session with `WAYLAND_DISPLAY` uses the native Wayland clipboard even when the compatibility `DISPLAY` variable is also present.
+- If the Wayland write fails and `DISPLAY` is available, the same image is retried through the X11 clipboard owner. A pure X11 session continues to use only that owner.
+- Success from either backend completes the existing capture commit. If every available backend fails, the service returns `IMAGE_CLIPBOARD_FAILED` and the overlay remains available for retry, save or pin.
