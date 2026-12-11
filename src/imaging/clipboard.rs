@@ -88,15 +88,36 @@ impl ClipboardWriter for SystemClipboardWriter {
 #[cfg(target_os = "linux")]
 impl ClipboardWriter for SystemClipboardWriter {
     fn write(&self, image: ClipboardImage) -> Result<(), ImageError> {
-        let result = if std::env::var_os("DISPLAY").is_some() {
-            write_x11_image(&image)
-        } else if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-            write_wayland_image(&image)
-        } else {
-            Err("clipboard display unavailable".into())
-        };
+        let result = write_linux_image_with(
+            &image,
+            std::env::var_os("WAYLAND_DISPLAY").is_some(),
+            std::env::var_os("DISPLAY").is_some(),
+            write_wayland_image,
+            write_x11_image,
+        );
         result.map_err(|_| clipboard_error())
     }
+}
+
+#[cfg(target_os = "linux")]
+fn write_linux_image_with(
+    image: &ClipboardImage,
+    wayland_available: bool,
+    x11_available: bool,
+    mut write_wayland: impl FnMut(&ClipboardImage) -> Result<(), String>,
+    mut write_x11: impl FnMut(&ClipboardImage) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut last_error = None;
+    if wayland_available {
+        match write_wayland(image) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if x11_available {
+        return write_x11(image);
+    }
+    Err(last_error.unwrap_or_else(|| "clipboard display unavailable".into()))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -320,4 +341,133 @@ pub fn clipboard_error() -> ImageError {
         "IMAGE_CLIPBOARD_FAILED",
         "Unable to write image to the clipboard",
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::{write_linux_image_with, ClipboardImage};
+
+    fn image() -> ClipboardImage {
+        ClipboardImage {
+            width: 1,
+            height: 1,
+            rgba: vec![12, 34, 56, 255],
+        }
+    }
+
+    #[test]
+    fn prefers_wayland_when_both_displays_are_available() {
+        let calls = RefCell::new(Vec::new());
+
+        for _ in 0..2 {
+            write_linux_image_with(
+                &image(),
+                true,
+                true,
+                |_| {
+                    calls.borrow_mut().push("wayland");
+                    Ok(())
+                },
+                |_| {
+                    calls.borrow_mut().push("x11");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+
+        assert_eq!(*calls.borrow(), vec!["wayland", "wayland"]);
+    }
+
+    #[test]
+    fn falls_back_to_x11_when_wayland_write_fails() {
+        let calls = RefCell::new(Vec::new());
+
+        write_linux_image_with(
+            &image(),
+            true,
+            true,
+            |_| {
+                calls.borrow_mut().push("wayland");
+                Err("wayland unavailable".into())
+            },
+            |_| {
+                calls.borrow_mut().push("x11");
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(*calls.borrow(), vec!["wayland", "x11"]);
+    }
+
+    #[test]
+    fn uses_x11_when_wayland_is_unavailable() {
+        let calls = RefCell::new(Vec::new());
+
+        write_linux_image_with(
+            &image(),
+            false,
+            true,
+            |_| {
+                calls.borrow_mut().push("wayland");
+                Ok(())
+            },
+            |_| {
+                calls.borrow_mut().push("x11");
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(*calls.borrow(), vec!["x11"]);
+    }
+
+    #[test]
+    fn returns_the_last_error_after_all_available_backends_fail() {
+        let calls = RefCell::new(Vec::new());
+
+        let error = write_linux_image_with(
+            &image(),
+            true,
+            true,
+            |_| {
+                calls.borrow_mut().push("wayland");
+                Err("wayland unavailable".into())
+            },
+            |_| {
+                calls.borrow_mut().push("x11");
+                Err("x11 unavailable".into())
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(*calls.borrow(), vec!["wayland", "x11"]);
+        assert_eq!(error, "x11 unavailable");
+    }
+
+    #[test]
+    fn rejects_a_session_without_a_clipboard_display() {
+        let calls = RefCell::new(Vec::new());
+
+        let error = write_linux_image_with(
+            &image(),
+            false,
+            false,
+            |_| {
+                calls.borrow_mut().push("wayland");
+                Ok(())
+            },
+            |_| {
+                calls.borrow_mut().push("x11");
+                Ok(())
+            },
+        )
+        .unwrap_err();
+
+        assert!(calls.borrow().is_empty());
+        assert_eq!(error, "clipboard display unavailable");
+    }
 }
