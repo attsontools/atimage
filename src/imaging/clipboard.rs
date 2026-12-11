@@ -361,22 +361,24 @@ mod tests {
     fn prefers_wayland_when_both_displays_are_available() {
         let calls = RefCell::new(Vec::new());
 
-        write_linux_image_with(
-            &image(),
-            true,
-            true,
-            |_| {
-                calls.borrow_mut().push("wayland");
-                Ok(())
-            },
-            |_| {
-                calls.borrow_mut().push("x11");
-                Ok(())
-            },
-        )
-        .unwrap();
+        for _ in 0..2 {
+            write_linux_image_with(
+                &image(),
+                true,
+                true,
+                |_| {
+                    calls.borrow_mut().push("wayland");
+                    Ok(())
+                },
+                |_| {
+                    calls.borrow_mut().push("x11");
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
 
-        assert_eq!(*calls.borrow(), vec!["wayland"]);
+        assert_eq!(*calls.borrow(), vec!["wayland", "wayland"]);
     }
 
     #[test]
