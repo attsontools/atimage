@@ -10,9 +10,7 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use atimage::imaging::capture::{CaptureBackend, CaptureBackendError, CaptureMonitor};
-use atimage::imaging::clipboard::{
-    encode_linux_formats, replace_owner_with_retry, ClipboardImage, ClipboardWriter,
-};
+use atimage::imaging::clipboard::{encode_linux_formats, ClipboardImage, ClipboardWriter};
 use atimage::imaging::windows::RawWindow;
 use atimage::service::ImageService;
 use atimage::ImageError;
@@ -105,45 +103,6 @@ fn maps_platform_failures_and_never_passes_arbitrary_paths_to_the_writer() {
         .unwrap_err();
     assert_eq!(error.code, "IMAGE_RESOURCE_NOT_FOUND");
     assert_eq!(*writer.calls.lock().unwrap(), 1);
-}
-
-#[test]
-fn replaces_a_clipboard_owner_only_after_a_candidate_is_ready() {
-    let mut owner = Some("previous");
-    let mut attempts = 0;
-    let mut stopped = Vec::new();
-
-    replace_owner_with_retry(
-        &mut owner,
-        3,
-        || {
-            attempts += 1;
-            if attempts < 2 {
-                Err("candidate failed".to_string())
-            } else {
-                Ok("candidate")
-            }
-        },
-        |owner| stopped.push(*owner),
-        || {},
-    )
-    .unwrap();
-
-    assert_eq!(attempts, 2);
-    assert_eq!(owner, Some("candidate"));
-    assert_eq!(stopped, vec!["previous"]);
-
-    let mut owner = Some("stable");
-    let error = replace_owner_with_retry(
-        &mut owner,
-        2,
-        || Err::<&str, _>("still failed".to_string()),
-        |_| panic!("the stable owner must not be stopped"),
-        || {},
-    )
-    .unwrap_err();
-    assert_eq!(error, "still failed");
-    assert_eq!(owner, Some("stable"));
 }
 
 #[test]

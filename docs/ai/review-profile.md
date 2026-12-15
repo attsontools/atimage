@@ -95,6 +95,7 @@
 pnpm test
 pnpm build
 cargo test --locked
+xvfb-run -a -s "-maxbigreqsize 1" sh -c 'ATIMAGE_TEST_X11_DISPLAY="$DISPLAY" cargo test --locked --test x11_clipboard -- --ignored'
 pnpm build:plugin
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```

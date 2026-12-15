@@ -28,35 +28,6 @@ pub trait ClipboardWriter: Send + Sync {
     fn write(&self, image: ClipboardImage) -> Result<(), ImageError>;
 }
 
-pub fn replace_owner_with_retry<T>(
-    owner: &mut Option<T>,
-    attempts: usize,
-    mut start_candidate: impl FnMut() -> Result<T, String>,
-    mut stop_owner: impl FnMut(&mut T),
-    mut wait_before_retry: impl FnMut(),
-) -> Result<(), String> {
-    let attempts = attempts.max(1);
-    let mut last_error = None;
-    for attempt in 0..attempts {
-        match start_candidate() {
-            Ok(candidate) => {
-                let previous = owner.replace(candidate);
-                if let Some(mut previous) = previous {
-                    stop_owner(&mut previous);
-                }
-                return Ok(());
-            }
-            Err(error) => {
-                last_error = Some(error);
-                if attempt + 1 < attempts {
-                    wait_before_retry();
-                }
-            }
-        }
-    }
-    Err(last_error.unwrap_or_else(|| "clipboard owner unavailable".into()))
-}
-
 pub struct UnavailableClipboard;
 
 impl ClipboardWriter for UnavailableClipboard {
@@ -93,7 +64,7 @@ impl ClipboardWriter for SystemClipboardWriter {
             std::env::var_os("WAYLAND_DISPLAY").is_some(),
             std::env::var_os("DISPLAY").is_some(),
             write_wayland_image,
-            write_x11_image,
+            x11::write,
         );
         result.map_err(|_| clipboard_error())
     }
@@ -108,14 +79,14 @@ fn write_linux_image_with(
     mut write_x11: impl FnMut(&ClipboardImage) -> Result<(), String>,
 ) -> Result<(), String> {
     let mut last_error = None;
-    if wayland_available {
-        match write_wayland(image) {
+    if x11_available {
+        match write_x11(image) {
             Ok(()) => return Ok(()),
             Err(error) => last_error = Some(error),
         }
     }
-    if x11_available {
-        return write_x11(image);
+    if wayland_available {
+        return write_wayland(image);
     }
     Err(last_error.unwrap_or_else(|| "clipboard display unavailable".into()))
 }
@@ -128,144 +99,20 @@ impl ClipboardWriter for SystemClipboardWriter {
 }
 
 #[cfg(target_os = "linux")]
-const X11_OWNER_ENV: &str = "ATIMAGE_X11_CLIPBOARD_OWNER";
-#[cfg(target_os = "linux")]
-const X11_OWNER_ATTEMPTS: usize = 3;
-#[cfg(target_os = "linux")]
-static X11_OWNER: std::sync::OnceLock<std::sync::Mutex<Option<std::process::Child>>> =
-    std::sync::OnceLock::new();
+mod x11;
 
 #[cfg(target_os = "linux")]
-fn write_x11_image(image: &ClipboardImage) -> Result<(), String> {
-    let encoded = image.encode_png().map_err(|error| error.message)?;
-    let owner = X11_OWNER.get_or_init(|| std::sync::Mutex::new(None));
-    let mut owner = owner
-        .lock()
-        .map_err(|_| "clipboard owner unavailable".to_string())?;
-    replace_owner_with_retry(
-        &mut owner,
-        X11_OWNER_ATTEMPTS,
-        || start_x11_owner(&encoded),
-        stop_x11_owner,
-        || std::thread::sleep(std::time::Duration::from_millis(40)),
-    )
-}
-
-#[cfg(target_os = "linux")]
-fn start_x11_owner(encoded: &[u8]) -> Result<std::process::Child, String> {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command, Stdio};
-
-    let executable = std::env::current_exe().map_err(|error| error.to_string())?;
-    let mut child = Command::new(executable)
-        .env(X11_OWNER_ENV, "1")
-        .env("GDK_BACKEND", "x11")
-        .env(
-            "ATIMAGE_CLIPBOARD_PARENT_PID",
-            std::process::id().to_string(),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .map_err(|error| error.to_string())?;
-    let ready = (|| {
-        child
-            .stdin
-            .take()
-            .ok_or_else(|| "clipboard owner stdin unavailable".to_string())?
-            .write_all(encoded)
-            .map_err(|error| error.to_string())?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "clipboard owner stdout unavailable".to_string())?;
-        let mut response = String::new();
-        BufReader::new(stdout)
-            .read_line(&mut response)
-            .map_err(|error| error.to_string())?;
-        if response.trim() == "READY" {
-            Ok(())
-        } else {
-            Err("clipboard owner failed".to_string())
-        }
-    })();
-    if let Err(error) = ready {
-        stop_x11_owner(&mut child);
-        return Err(error);
-    }
-    Ok(child)
-}
-
-#[cfg(target_os = "linux")]
-fn stop_x11_owner(owner: &mut std::process::Child) {
-    let _ = owner.kill();
-    let _ = owner.wait();
-}
-
-#[cfg(target_os = "linux")]
-pub fn run_x11_clipboard_owner_if_requested() -> bool {
-    if std::env::var_os(X11_OWNER_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
+pub async fn run_x11_clipboard_owner_if_requested() -> bool {
+    if std::env::var_os(x11::OWNER_ENV).as_deref() != Some(std::ffi::OsStr::new("1")) {
         return false;
     }
-    if run_x11_clipboard_owner().is_err() {
-        println!("ERROR clipboard owner failed");
-    }
+    let _ = x11::run().await;
     true
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn run_x11_clipboard_owner_if_requested() -> bool {
+pub async fn run_x11_clipboard_owner_if_requested() -> bool {
     false
-}
-
-#[cfg(target_os = "linux")]
-fn run_x11_clipboard_owner() -> Result<(), String> {
-    use std::io::{Read, Write};
-
-    gtk::init().map_err(|error| error.to_string())?;
-    let mut encoded = Vec::new();
-    std::io::stdin()
-        .read_to_end(&mut encoded)
-        .map_err(|error| error.to_string())?;
-    let image = image::load_from_memory(&encoded)
-        .map_err(|error| error.to_string())?
-        .to_rgba8();
-    let (width, height) = image.dimensions();
-    let width = i32::try_from(width).map_err(|_| "clipboard width unavailable".to_string())?;
-    let height = i32::try_from(height).map_err(|_| "clipboard height unavailable".to_string())?;
-    let stride = width
-        .checked_mul(4)
-        .ok_or_else(|| "clipboard stride unavailable".to_string())?;
-    let pixbuf = gtk::gdk_pixbuf::Pixbuf::from_mut_slice(
-        image.into_raw(),
-        gtk::gdk_pixbuf::Colorspace::Rgb,
-        true,
-        8,
-        width,
-        height,
-        stride,
-    );
-    let display =
-        gtk::gdk::Display::default().ok_or_else(|| "X11 display unavailable".to_string())?;
-    let clipboard =
-        gtk::Clipboard::default(&display).ok_or_else(|| "X11 clipboard unavailable".to_string())?;
-    clipboard.set_image(&pixbuf);
-    display.flush();
-    let parent_pid = std::env::var("ATIMAGE_CLIPBOARD_PARENT_PID").unwrap_or_default();
-    gtk::glib::timeout_add_seconds_local(1, move || {
-        if parent_pid.is_empty() || std::path::Path::new("/proc").join(&parent_pid).exists() {
-            gtk::glib::ControlFlow::Continue
-        } else {
-            gtk::main_quit();
-            gtk::glib::ControlFlow::Break
-        }
-    });
-    println!("READY");
-    std::io::stdout()
-        .flush()
-        .map_err(|error| error.to_string())?;
-    gtk::main();
-    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -284,20 +131,24 @@ fn write_wayland_image(image: &ClipboardImage) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-pub fn encode_linux_formats(
-    image: &ClipboardImage,
-) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+fn opaque_rgb(rgba: &RgbaImage) -> image::RgbImage {
     use image::{Rgb, RgbImage};
 
-    let rgba = image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
-        .ok_or_else(|| "clipboard image invalid".to_string())?;
-    let rgb = RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+    RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
         let pixel = rgba.get_pixel(x, y);
         let alpha = u16::from(pixel[3]);
         Rgb(std::array::from_fn(|channel| {
             ((u16::from(pixel[channel]) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
         }))
-    });
+    })
+}
+
+pub fn encode_linux_formats(
+    image: &ClipboardImage,
+) -> Result<Vec<(&'static str, Vec<u8>)>, String> {
+    let rgba = image::RgbaImage::from_raw(image.width, image.height, image.rgba.clone())
+        .ok_or_else(|| "clipboard image invalid".to_string())?;
+    let rgb = opaque_rgb(&rgba);
     let encode = |source: DynamicImage, format| {
         let mut output = Cursor::new(Vec::new());
         source
@@ -358,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn prefers_wayland_when_both_displays_are_available() {
+    fn prefers_x11_when_both_displays_are_available() {
         let calls = RefCell::new(Vec::new());
 
         for _ in 0..2 {
@@ -378,11 +229,11 @@ mod tests {
             .unwrap();
         }
 
-        assert_eq!(*calls.borrow(), vec!["wayland", "wayland"]);
+        assert_eq!(*calls.borrow(), vec!["x11", "x11"]);
     }
 
     #[test]
-    fn falls_back_to_x11_when_wayland_write_fails() {
+    fn falls_back_to_wayland_when_x11_write_fails() {
         let calls = RefCell::new(Vec::new());
 
         write_linux_image_with(
@@ -391,16 +242,28 @@ mod tests {
             true,
             |_| {
                 calls.borrow_mut().push("wayland");
-                Err("wayland unavailable".into())
+                Ok(())
             },
             |_| {
                 calls.borrow_mut().push("x11");
-                Ok(())
+                Err("x11 unavailable".into())
             },
         )
         .unwrap();
 
-        assert_eq!(*calls.borrow(), vec!["wayland", "x11"]);
+        assert_eq!(*calls.borrow(), vec!["x11", "wayland"]);
+    }
+
+    #[test]
+    fn pure_wayland_does_not_start_an_x11_owner() {
+        write_linux_image_with(
+            &image(),
+            true,
+            false,
+            |_| Ok(()),
+            |_| panic!("no X11 display"),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -444,8 +307,8 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(*calls.borrow(), vec!["wayland", "x11"]);
-        assert_eq!(error, "x11 unavailable");
+        assert_eq!(*calls.borrow(), vec!["x11", "wayland"]);
+        assert_eq!(error, "wayland unavailable");
     }
 
     #[test]
