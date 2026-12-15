@@ -296,7 +296,6 @@ dependencies = [
  "fs2",
  "gstreamer",
  "gstreamer-app",
- "gtk",
  "hex",
  "image",
  "kamadak-exif",
@@ -306,6 +305,7 @@ dependencies = [
  "tokio",
  "uuid",
  "wl-clipboard-rs",
+ "x11rb",
  "xcap",
 ]
 

@@ -21,6 +21,8 @@
 
 ## Linux Clipboard
 
-- A session with `WAYLAND_DISPLAY` uses the native Wayland clipboard even when the compatibility `DISPLAY` variable is also present.
-- If the Wayland write fails and `DISPLAY` is available, the same image is retried through the X11 clipboard owner. A pure X11 session continues to use only that owner.
+- With `DISPLAY` available, the image service uses X11 first, including in mixed XWayland sessions. It reuses one clipboard helper across capture commits and image copies. A write succeeds after the helper has confirmed selection ownership.
+- The helper publishes PNG, BMP and JPEG images. It fills a single X11 property before sending the selection notification, splitting writes at the server's maximum request size when necessary. Readers receive the requested image format directly.
+- Losing the selection releases the current image. The helper can claim it again on the next copy and exits when the service disconnects. If communication fails, the service retries the image with a fresh helper once.
+- If X11 is unavailable or fails, the service uses the native Wayland clipboard when `WAYLAND_DISPLAY` is present.
 - Success from either backend completes the existing capture commit. If every available backend fails, the service returns `IMAGE_CLIPBOARD_FAILED` and the overlay remains available for retry, save or pin.

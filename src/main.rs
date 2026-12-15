@@ -5,7 +5,7 @@ mod service_metadata;
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     std::hint::black_box(service_metadata::RECORD);
-    if atimage::imaging::clipboard::run_x11_clipboard_owner_if_requested() {
+    if atimage::imaging::clipboard::run_x11_clipboard_owner_if_requested().await {
         return;
     }
     if let Err(error) = run().await {

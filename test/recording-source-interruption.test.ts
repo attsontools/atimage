@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { ImageHost } from '../src/frontend/host';
 import { deferred, installBrowserStubs, setupComponent } from './vueSetupHarness';
 
 function source() {
@@ -9,6 +10,47 @@ function source() {
 }
 
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+it('sends cloneable native recording settings and starts the selected region after countdown', async () => {
+  installBrowserStubs();
+  vi.useFakeTimers();
+  const requests: unknown[] = [];
+  const view = setupComponent('../src/components/image/CaptureOverlay.vue', {
+    request: vi.fn(async (method, params) => {
+      requests.push(structuredClone({ method, params }));
+      if (method === 'image.recording.prepare') {
+        return {
+          sessionId: 'session', sourceLabel: 'screen', sourceWidth: 800, sourceHeight: 600,
+          preview: { resourceId: 'preview', resourceUrl: 'trusted:preview' }
+        };
+      }
+      return {};
+    }) as ImageHost['request']
+  });
+  const { state } = view;
+  state.nativeCapabilitiesLoaded.value = true;
+  state.nativeCapabilities.value.supported = true;
+  state.viewportW.value = 800;
+  state.viewportH.value = 600;
+  state.recordingState.value = 'selecting-region';
+  state.selection.value = { x: 10, y: 20, w: 640, h: 480 };
+  const options = { resolution: '720', frameRate: 60, systemAudio: false, microphone: true };
+  state.recordingOptions.value = { ...options };
+
+  const starting = state.startRecording();
+  await vi.advanceTimersByTimeAsync(4000);
+  await starting;
+
+  expect(view.message.error).not.toHaveBeenCalled();
+  expect(requests).toEqual([
+    { method: 'image.recording.prepare', params: { source: 'region', options } },
+    { method: 'image.recording.start', params: {
+      sessionId: 'session', region: { x: 10, y: 20, width: 640, height: 480 }, resolution: '720', frameRate: 60
+    } }
+  ]);
+  expect(state.recordingState.value).toBe('recording');
+  view.unmount();
+});
 
 describe('display source interruption', () => {
   it.each(['recording', 'paused'] as const)('preserves stop-and-save behavior when an active %s source ends', async (phase) => {

@@ -1253,7 +1253,7 @@ async function prepareSource(preserveSelection = false): Promise<boolean> {
     if (nativeCapabilities.value.supported) {
       const prepared = await host.request<NativeRecordingPrepared>('image.recording.prepare', {
         source: recordingSource.value,
-        options: recordingOptions.value
+        options: { ...recordingOptions.value }
       });
       if (prepareToken !== sourcePrepareToken || componentDisposed) {
         await host.request('image.recording.cancel', { sessionId: prepared.sessionId }).catch(() => {});
