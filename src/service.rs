@@ -547,7 +547,7 @@ impl ImageService {
         if self.recording.has_active()?
             || self.recording_chunks.has_active()?
             || self.blobs.has_active()?
-            || self.resources.has_entries()?
+            || self.resources.has_entries(now_ms())?
             || self.selections.has_pending()?
         {
             return Ok(false);

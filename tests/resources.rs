@@ -89,3 +89,131 @@ fn scopes_resources_to_generation_expiration_and_release() {
         "IMAGE_RESOURCE_NOT_FOUND"
     );
 }
+
+#[test]
+fn registration_physically_reclaims_expired_resources() {
+    let directory = tempfile::tempdir().unwrap();
+    let registry = ResourceRegistry::new(directory.path(), "generation-1").unwrap();
+    let expired_path = registry.resource_root().join("expired.png");
+    fs::write(&expired_path, b"expired").unwrap();
+    let expired = registry
+        .register(
+            &expired_path,
+            ImageMime::Png,
+            1_000,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+    let current_path = registry.resource_root().join("current.png");
+    fs::write(&current_path, b"current").unwrap();
+
+    registry
+        .register(
+            &current_path,
+            ImageMime::Png,
+            1_501,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+
+    assert!(!expired_path.exists());
+    assert_eq!(
+        registry
+            .resolve_current(&expired.resource_id, 1_501)
+            .unwrap_err()
+            .code,
+        "IMAGE_RESOURCE_NOT_FOUND"
+    );
+}
+
+#[test]
+fn failed_cleanup_stays_unresolvable_without_blocking_registration_and_retries() {
+    let directory = tempfile::tempdir().unwrap();
+    let registry = ResourceRegistry::new(directory.path(), "generation-1").unwrap();
+    let expired_path = registry.resource_root().join("expired.png");
+    fs::write(&expired_path, b"expired").unwrap();
+    let expired = registry
+        .register(
+            &expired_path,
+            ImageMime::Png,
+            1_000,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+    fs::remove_file(&expired_path).unwrap();
+    fs::create_dir(&expired_path).unwrap();
+    let current_path = registry.resource_root().join("current.png");
+    fs::write(&current_path, b"current").unwrap();
+
+    let current = registry
+        .register(
+            &current_path,
+            ImageMime::Png,
+            1_501,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert!(registry
+        .resolve_current(&current.resource_id, 1_501)
+        .is_ok());
+    assert_eq!(
+        registry
+            .resolve_current(&expired.resource_id, 1_501)
+            .unwrap_err()
+            .code,
+        "IMAGE_RESOURCE_EXPIRED"
+    );
+    assert_eq!(
+        registry
+            .resolve_current(&expired.resource_id, 1_100)
+            .unwrap_err()
+            .code,
+        "IMAGE_RESOURCE_EXPIRED"
+    );
+
+    fs::remove_dir(&expired_path).unwrap();
+    let trigger_path = registry.resource_root().join("trigger.png");
+    fs::write(&trigger_path, b"trigger").unwrap();
+    registry
+        .register(
+            &trigger_path,
+            ImageMime::Png,
+            1_502,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    assert_eq!(
+        registry
+            .resolve_current(&expired.resource_id, 1_502)
+            .unwrap_err()
+            .code,
+        "IMAGE_RESOURCE_NOT_FOUND"
+    );
+}
+
+#[test]
+fn release_is_idempotent_for_reclaimed_and_pending_cleanup_resources() {
+    let directory = tempfile::tempdir().unwrap();
+    let registry = ResourceRegistry::new(directory.path(), "generation-1").unwrap();
+    let path = registry.resource_root().join("release.png");
+    fs::write(&path, b"release").unwrap();
+    let resource = registry
+        .register(&path, ImageMime::Png, 1_000, Duration::from_secs(60))
+        .unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+
+    registry.release(&resource.resource_id).unwrap();
+    registry.release(&resource.resource_id).unwrap();
+    assert_eq!(
+        registry
+            .resolve_current(&resource.resource_id, 1_001)
+            .unwrap_err()
+            .code,
+        "IMAGE_RESOURCE_NOT_FOUND"
+    );
+
+    fs::remove_dir(&path).unwrap();
+    registry.release(&resource.resource_id).unwrap();
+    registry.release(&resource.resource_id).unwrap();
+}

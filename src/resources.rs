@@ -21,7 +21,19 @@ pub struct ResourceDescriptor {
 pub struct ResourceRegistry {
     resource_root: PathBuf,
     generation: String,
-    entries: Mutex<HashMap<ResourceId, ResourceDescriptor>>,
+    entries: Mutex<HashMap<ResourceId, ResourceEntry>>,
+}
+
+struct ResourceEntry {
+    descriptor: ResourceDescriptor,
+    state: ResourceState,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResourceState {
+    Active,
+    Expired,
+    Released,
 }
 
 impl ResourceRegistry {
@@ -59,6 +71,7 @@ impl ResourceRegistry {
         now_ms: u64,
         ttl: Duration,
     ) -> Result<PublicResource, ImageError> {
+        self.cleanup_expired(now_ms)?;
         let mime = mime.into();
         let path = path.as_ref().canonicalize().map_err(|_| resource_error())?;
         if !path.starts_with(&self.resource_root) {
@@ -85,10 +98,13 @@ impl ResourceRegistry {
             width,
             height,
         };
-        self.entries
-            .lock()
-            .map_err(|_| resource_error())?
-            .insert(resource_id, descriptor);
+        self.entries.lock().map_err(|_| resource_error())?.insert(
+            resource_id,
+            ResourceEntry {
+                descriptor,
+                state: ResourceState::Active,
+            },
+        );
         Ok(public)
     }
 
@@ -99,16 +115,23 @@ impl ResourceRegistry {
         now_ms: u64,
     ) -> Result<ResourceDescriptor, ImageError> {
         let entries = self.entries.lock().map_err(|_| resource_error())?;
-        let descriptor = entries.get(resource_id).ok_or_else(|| {
+        let entry = entries.get(resource_id).ok_or_else(|| {
             ImageError::new("IMAGE_RESOURCE_NOT_FOUND", "Image resource was not found")
         })?;
+        if entry.state == ResourceState::Released {
+            return Err(ImageError::new(
+                "IMAGE_RESOURCE_NOT_FOUND",
+                "Image resource was not found",
+            ));
+        }
+        let descriptor = &entry.descriptor;
         if descriptor.generation != generation {
             return Err(ImageError::new(
                 "IMAGE_RESOURCE_STALE",
                 "Image resource belongs to another generation",
             ));
         }
-        if now_ms > descriptor.expires_at_ms {
+        if entry.state == ResourceState::Expired || now_ms > descriptor.expires_at_ms {
             return Err(ImageError::new(
                 "IMAGE_RESOURCE_EXPIRED",
                 "Image resource has expired",
@@ -125,7 +148,8 @@ impl ResourceRegistry {
         self.resolve(resource_id, &self.generation, now_ms)
     }
 
-    pub(crate) fn has_entries(&self) -> Result<bool, ImageError> {
+    pub(crate) fn has_entries(&self, now_ms: u64) -> Result<bool, ImageError> {
+        self.cleanup_expired(now_ms)?;
         Ok(!self
             .entries
             .lock()
@@ -135,28 +159,49 @@ impl ResourceRegistry {
 
     pub fn shutdown(&self) -> Result<(), ImageError> {
         let mut entries = self.entries.lock().map_err(|_| resource_error())?;
-        let mut failed = false;
-        for (_, entry) in entries.drain() {
-            failed |= fs::remove_file(entry.path).is_err();
+        for entry in entries.values_mut() {
+            entry.state = ResourceState::Released;
         }
-        if failed {
+        cleanup_entries(&mut entries);
+        if !entries.is_empty() {
             return Err(resource_error());
         }
         Ok(())
     }
 
     pub fn release(&self, resource_id: &ResourceId) -> Result<(), ImageError> {
-        let descriptor = self
-            .entries
-            .lock()
-            .map_err(|_| resource_error())?
-            .remove(resource_id)
-            .ok_or_else(|| {
-                ImageError::new("IMAGE_RESOURCE_NOT_FOUND", "Image resource was not found")
-            })?;
-        fs::remove_file(descriptor.path).map_err(|_| resource_error())?;
+        let mut entries = self.entries.lock().map_err(|_| resource_error())?;
+        let Some(entry) = entries.get_mut(resource_id) else {
+            return Ok(());
+        };
+        entry.state = ResourceState::Released;
+        cleanup_entries(&mut entries);
         Ok(())
     }
+
+    fn cleanup_expired(&self, now_ms: u64) -> Result<(), ImageError> {
+        let mut entries = self.entries.lock().map_err(|_| resource_error())?;
+        for entry in entries.values_mut() {
+            if entry.state == ResourceState::Active && now_ms > entry.descriptor.expires_at_ms {
+                entry.state = ResourceState::Expired;
+            }
+        }
+        cleanup_entries(&mut entries);
+        Ok(())
+    }
+}
+
+fn cleanup_entries(entries: &mut HashMap<ResourceId, ResourceEntry>) {
+    entries.retain(|_, entry| {
+        if entry.state == ResourceState::Active {
+            return true;
+        }
+        match fs::remove_file(&entry.descriptor.path) {
+            Ok(()) => false,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        }
+    });
 }
 
 fn resource_error() -> ImageError {

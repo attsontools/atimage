@@ -276,6 +276,43 @@ fn replaces_capture_resources_and_uses_only_tracked_pngs_for_commit_and_pin() {
 }
 
 #[test]
+fn expired_capture_cleanup_failure_does_not_half_commit_the_next_prepare() {
+    let directory = tempfile::tempdir().unwrap();
+    let capture = Arc::new(FakeCapture {
+        monitors: vec![monitor("primary", true)],
+        bytes: png_bytes(),
+        windows: Vec::new(),
+        calls: Mutex::new(Vec::new()),
+        error: None,
+    });
+    let service = build_service(
+        directory.path(),
+        capture,
+        Arc::new(FakeClipboard::default()),
+    );
+    let first = prepare(&service, 1_000);
+    let first_path = std::fs::read_dir(service.resources().resource_root())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::remove_file(&first_path).unwrap();
+    std::fs::create_dir(&first_path).unwrap();
+
+    let second = prepare(&service, 3_602_001);
+
+    assert_ne!(second, first);
+    assert!(service
+        .request_at(
+            "image.capture.commit",
+            json!({ "resourceId": second }),
+            3_602_002,
+        )
+        .is_ok());
+}
+
+#[test]
 fn maps_capture_cancellation_and_backend_details_to_bounded_public_errors() {
     let directory = tempfile::tempdir().unwrap();
     let capture = Arc::new(FakeCapture {
