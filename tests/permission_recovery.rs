@@ -181,12 +181,16 @@ async fn retains_unsaved_resources_and_pin_sources_after_denial() {
     let service = service(root.path());
     let path = service.resources().resource_root().join("unsaved.png");
     std::fs::write(&path, b"unsaved output").unwrap();
+    let registered_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     let resource = service
         .resources()
         .register(
             &path,
             atimage::models::ImageMime::Png,
-            0,
+            registered_at,
             Duration::from_secs(60),
         )
         .unwrap();
@@ -195,6 +199,32 @@ async fn retains_unsaved_resources_and_pin_sources_after_denial() {
     still_available(&client).await;
     assert_eq!(std::fs::read(&path).unwrap(), b"unsaved output");
     service.resources().release(&resource.resource_id).unwrap();
+    retired(running).await;
+}
+
+#[tokio::test]
+async fn failed_expired_resource_cleanup_delays_permission_retirement_until_retry_succeeds() {
+    let root = tempfile::tempdir().unwrap();
+    let service = service(root.path());
+    let path = service.resources().resource_root().join("expired.png");
+    std::fs::write(&path, b"expired output").unwrap();
+    service
+        .resources()
+        .register(
+            &path,
+            atimage::models::ImageMime::Png,
+            0,
+            Duration::from_millis(1),
+        )
+        .unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let (client, running) = start(root.path(), service).await;
+
+    deny(&client).await;
+    still_available(&client).await;
+
+    std::fs::remove_dir(&path).unwrap();
     retired(running).await;
 }
 
